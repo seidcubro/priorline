@@ -1195,7 +1195,8 @@ def render(path, p, r, theme, occasion, handle, voice, season, own, parts=None):
         "objective": "show a pick that came in" if called else "explain a pick before the game",
         "player": p["player_name"], "team": p.get("team"), "game": p.get("game"),
         "market": p["market_code"], "side": p["side"], "tier": p.get("tier"),
-        "script": told, "seconds": total, "scenes": [k for k, _, _ in parts],
+        "script": told, "parts": [s for _, _, s in parts], "seconds": total,
+        "scenes": [k for k, _, _ in parts],
         "evidence": [b.get("kicker") or b.get("heading") for _, b, _ in parts
                      if isinstance(b, dict) and (b.get("kicker") or b.get("heading"))],
         "against": told.count("case against") + told.count("thing against")
@@ -1536,7 +1537,8 @@ def render_receipt(path, picks, score, label, where, day, r, handle, voice, seas
         "\n\n".join(p[3] for p in parts) + "\n", encoding="utf-8")
     intel.register(path, {
         "format": "receipt", "objective": "show a whole card, wins and losses",
-        "game": where, "script": " ".join(p[3] for p in parts), "seconds": total,
+        "game": where, "script": " ".join(p[3] for p in parts),
+        "parts": [p[3] for p in parts], "seconds": total,
         "scenes": [p[0] for p in parts], "voice": voice, "music": own is not None,
         "result": f"{score[0]} of {score[1]}"})
     return total
@@ -1780,7 +1782,8 @@ def best_video(a, folder, own, data):
                                         encoding="utf-8")
     intel.register(path, {
         "format": "best", "objective": "send people to the board",
-        "script": " ".join(s for _, _, s in parts), "seconds": total,
+        "script": " ".join(s for _, _, s in parts), "parts": [s for _, _, s in parts],
+        "seconds": total,
         "scenes": [k for k, _, _ in parts], "voice": voice, "music": own is not None})
     print(f"  {path.name}: {total:.0f} seconds, {len(picks)} picks")
     post_outbox.send(folder)

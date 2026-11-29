@@ -62,7 +62,9 @@ def send(folder) -> int:
         n = 0
         for f in sorted(folder.iterdir()):
             # The words to read over a video are for building it, not posting it.
-            script = f.suffix == ".txt" and f.stem.startswith("video-")
+            # The caption written for each video is for posting and does go.
+            script = (f.suffix == ".txt" and f.stem.startswith("video-")
+                      and not f.stem.endswith("-caption"))
             if f.is_file() and f.suffix in SEND and f.name not in SKIP and not script:
                 target = out / f.name
                 if (not target.exists() or target.stat().st_size != f.stat().st_size

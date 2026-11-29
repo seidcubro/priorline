@@ -10,6 +10,7 @@ because the videos are made on my machine, not on the server, and none of this
 may ever reach the prediction models.
 
     python scripts/marketing_intel.py backfill          record videos already made
+    python scripts/marketing_intel.py captions          write every caption again
     python scripts/marketing_intel.py list              what is on file
     python scripts/marketing_intel.py link ASSET URL    tie a posted reel to its video
     python scripts/marketing_intel.py pull              read Instagram's numbers
@@ -129,13 +130,76 @@ def norm(text):
     return re.sub(r"[^a-z0-9 ]", "", str(text or "").lower())[:60].strip()
 
 
+# What the voice says to carry a viewer from one scene to the next. None of
+# it belongs in a caption someone reads.
+LEADS = ("First up. ", "Now, why. ", "Now check this out. ", "And here's the big one. ",
+         "And the big one. ", "Start here. ", "And get this. ", "So here's the play. ")
+FILLER = (" Let's break it down.", " Over, or under?", " Here's both sides.",
+          " Here's the receipt, and here's why.", " Here's why.", " Here they are.")
+MINE = [(r"\b[Ww]e're\b", "I'm"), (r"\b[Ww]e've\b", "I've"), (r"\b[Ww]e are\b", "I am"),
+        (r"\b[Ww]e were\b", "I was"), (r"\b[Ww]e\b", "I"), (r"\bOur\b", "My"),
+        (r"\bour\b", "my")]
+
+
+def written(say):
+    """A spoken line as it should read: no lead-in, no shouting, and in my own
+    voice, which is how every other caption on the account is written."""
+    say = re.sub(r"\s*Every pick, graded in public.*$", "", say.strip(), flags=re.S)
+    for lead in LEADS:
+        if say.startswith(lead):
+            say = say[len(lead):]
+    for words in FILLER:
+        say = say.replace(words, "")
+    say = say.replace("!", ".").replace(" percent", "%")
+    for old, new in MINE:
+        say = re.sub(old, new, say)
+    say = say.strip()
+    return say[:1].upper() + say[1:]
+
+
 def caption(meta):
-    """A caption to post with, which is also how the reel is found again."""
-    hook = re.split(r"(?<=[.!?])\s", meta["script"].strip())[0].replace("!", ".")
-    tags = {"pick": "#NFL #PlayerProps", "called": "#NFL #Receipts", "receipt": "#NFL #Receipts",
-            "best": "#NFL #PlayerProps"}.get(meta["format"], "#NFL")
-    return (f"{hook}\n\nEvery pick graded in public, win or lose, at priorline.io\n\n"
-            f"{LEGAL}\n\n{tags}")
+    """The caption to post with that video: the call, then every number the
+    video gives for and against it, in the order it gives them.
+
+    It is also how the reel is found again, so the first line has to belong
+    to this video and no other.
+    """
+    parts = [p.strip() for p in (meta.get("parts") or [meta["script"]]) if p and p.strip()]
+    body = [written(p) for p in parts]
+    if meta["format"] == "pick" and len(parts) > 2:
+        call = re.search(r"We're going (.+?)[!.]$", parts[-2] if "graded in public" in parts[-1]
+                         else parts[-1])
+        if call:
+            # "Josh Allen under 1.5 touchdown passes." and then the reasons.
+            body[0] = f"{parts[0].split(',')[0]} {call.group(1)}."
+            at = len(parts) - (2 if "graded in public" in parts[-1] else 1)
+            body[at] = re.sub(r"\s*I'm going .+$", "", body[at])
+    body = [b for b in body if b]
+    teams = [re.sub(r"\W", "", t) for t in str(meta.get("game") or "").split(" at ")]
+    tags = " ".join(["#" + t for t in teams if t and len(teams) == 2]
+                    + ["#NFLProps", "#PlayerProps"])
+    return "\n\n".join(body + [
+        "Every pick is graded in public, win or lose. Full board and the whole record "
+        "at priorline.io (link in bio).", LEGAL, tags])
+
+
+def recaption():
+    """Write the caption again for every video on file, from the script kept
+    beside it. Nothing is rendered and no numbers are touched."""
+    con, n = db(), 0
+    for a in con.execute("SELECT * FROM assets").fetchall():
+        mp4 = Path(a["path"])
+        txt = mp4.with_suffix(".txt")
+        if not txt.exists():
+            continue
+        parts = re.split(r"\n\s*\n", txt.read_text(encoding="utf-8").strip())
+        cap = caption({**dict(a), "parts": parts})
+        con.execute("UPDATE assets SET caption = ? WHERE id = ?", (cap, a["id"]))
+        mp4.with_name(mp4.stem + "-caption.txt").write_text(cap + "\n", encoding="utf-8")
+        n += 1
+    con.commit()
+    con.close()
+    print(f"{n} caption(s) written")
 
 
 def register(path, meta):
@@ -156,7 +220,7 @@ def register(path, meta):
         m["hook"] = re.split(r"(?<=[.!?])\s", script.strip())[0]
         m["words"] = len(script.split())
         m["voice_chars"] = len(script) if meta.get("voice") else 0
-        m["caption"] = caption(m)
+        m["caption"] = caption({**m, "parts": meta.get("parts")})
         aid = hashlib.sha1(f"{path.name}|{script}".encode()).hexdigest()[:10]
         con = db()
         cols = ["id", "made_at", "path"] + list(m)
@@ -198,6 +262,7 @@ def backfill():
                else "best" if "best" in name else "pick")
         who = re.sub(r"^video-(called-|\d+-)?", "", name).replace("-", " ").title()
         register(mp4, {"format": fmt, "script": script.replace("\n\n", " "),
+                       "parts": script.split("\n\n"),
                        "player": who if fmt in ("pick", "called") else None,
                        "seconds": seconds_of(mp4), "voice": "unknown", "music": True,
                        "against": script.count("case against") + script.count("thing against")})
@@ -406,7 +471,7 @@ def selftest():
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for name in ("backfill", "list", "pull", "report", "selftest"):
+    for name in ("backfill", "captions", "list", "pull", "report", "selftest"):
         sub.add_parser(name)
     p = sub.add_parser("link")
     p.add_argument("asset")
@@ -424,6 +489,8 @@ def main():
     a = ap.parse_args()
     if a.cmd == "backfill":
         backfill()
+    elif a.cmd == "captions":
+        recaption()
     elif a.cmd == "list":
         for r in db().execute("SELECT * FROM assets ORDER BY made_at"):
             print(f"{r['id']}  {r['format']:<8} {(r['seconds'] or 0):>3.0f}s  "

@@ -1,42 +1,42 @@
-"""What the marketing has made, how it did, and what that says to try next.
+"""What the marketing has made and how each post did.
 
-Posting stays by hand. This is everything around the post: a record of every
-video and what went into it, the numbers Instagram reports for each one after I
-post it, a register of experiments, and a weekly report that says what it can
-and cannot conclude yet.
+Posting stays by hand. This is the record around the post: every video and what
+went into it, every post Instagram reports on the account whether or not I can
+tie it to a video yet, and its numbers at fixed ages so two posts are compared
+at the same age.
 
 It keeps its own small database beside the videos (marketing/.cache/marketing.db)
 because the videos are made on my machine, not on the server, and none of this
-may ever reach the prediction models.
+may ever reach the prediction models. A copy goes to Drive once a day.
 
+    python scripts/marketing_intel.py collect           read Instagram (run hourly)
+    python scripts/marketing_intel.py health            token, permissions, last read
+    python scripts/marketing_intel.py renew             a new long-lived token
+    python scripts/marketing_intel.py unmatched         posts not tied to a video
+    python scripts/marketing_intel.py link ASSET URL    tie a posted reel to its video
+    python scripts/marketing_intel.py list              what is on file
     python scripts/marketing_intel.py backfill          record videos already made
     python scripts/marketing_intel.py captions          write every caption again
-    python scripts/marketing_intel.py list              what is on file
-    python scripts/marketing_intel.py link ASSET URL    tie a posted reel to its video
-    python scripts/marketing_intel.py pull              read Instagram's numbers
-    python scripts/marketing_intel.py import FILE.csv   or type them in by hand
-    python scripts/marketing_intel.py experiment ...    add / list / close
-    python scripts/marketing_intel.py report            the weekly read
+    python scripts/marketing_intel.py import FILE.csv   numbers typed in by hand
+    python scripts/marketing_intel.py backup            copy the record to Drive
+    python scripts/marketing_intel.py schedule          the hourly task, for Windows
     python scripts/marketing_intel.py selftest
 
-Instagram: `pull` needs a professional account, a Meta developer app, and a
-long-lived token that can read insights (instagram_business_basic and
-instagram_business_manage_insights with Instagram Login, or instagram_basic and
-instagram_manage_insights through a Facebook Page). Save them
-on my machine only, in marketing/.cache/instagram.json:
+What is learned from the record, the experiments, the report and the dashboard
+are in marketing_strategy.py.
 
-    {"token": "...", "ig_user_id": "..."}
+Instagram: marketing/.cache/instagram.json, on my machine only:
 
-Until then `import` takes the same numbers typed from the Insights screen. A
-CSV with a header row: asset (id, file name or reel URL), then any of views,
-reach, likes, comments, shares, saves, avg_watch_seconds, total_watch_seconds,
-profile_visits, link_clicks.
+    {"token": "...", "ig_user_id": "...", "app_id": "...", "app_secret": "..."}
 
-A reel is matched to its video by the first words of the caption this writes
-beside each video, so post with that caption, or use `link`.
+app_id and app_secret are optional. With them the token's expiry can be read
+and the token renewed without me; without them a token made through a Facebook
+Page cannot be checked and I am told when it stops working. A token made with
+Instagram Login (it starts IG) renews itself and needs neither.
 
-The report never calls a difference real on fewer than MIN_ARM posts an arm,
-and says so where it is short. Six reels cannot tell me what works.
+A post is tied to a video once and for good by Instagram's own id for it, so a
+caption can be edited afterwards. When more than one video could be the post,
+nothing is tied and `unmatched` lists the candidates.
 """
 
 from __future__ import annotations
@@ -47,10 +47,11 @@ import datetime as dt
 import hashlib
 import json
 import re
+import shutil
 import sqlite3
-import statistics
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -61,17 +62,30 @@ CACHE = ROOT / "marketing" / ".cache"
 POSTS = ROOT / "marketing" / "social" / "posts"
 REPORTS = ROOT / "marketing" / "reports"
 DB = [CACHE / "marketing.db"]
+TOKEN = [CACHE / "instagram.json"]
 GRAPH = "https://graph.facebook.com/v21.0"
-MIN_ARM = 8
+INSTA = "https://graph.instagram.com/v21.0"
 LEGAL = "21+. Projections, not betting advice. Gambling problem? Call 1-800-GAMBLER."
+WAIT = [2.0]                      # seconds before the first retry
+OUTBOX = [True]                   # off in the tests, which must not write to Drive
+BUSY = 80                         # percent of the hourly allowance, then stop
+# Hours after posting at which a post's numbers are kept, so that two posts are
+# only ever compared at the same age.
+BUCKETS = (1, 6, 24, 72, 168, 720)
 # Asked for one at a time, because which of these exist depends on the API
 # version and the kind of post, and one refusal must not lose the rest.
 METRICS = {"views": "views", "reach": "reach", "likes": "likes", "comments": "comments",
            "shares": "shares", "saved": "saves", "total_interactions": "interactions",
            "ig_reels_avg_watch_time": "avg_watch_seconds",
-           "ig_reels_video_view_total_time": "total_watch_seconds"}
+           "ig_reels_video_view_total_time": "total_watch_seconds",
+           "profile_visits": "profile_visits", "follows": "follows"}
 FIELDS = ["views", "reach", "likes", "comments", "shares", "saves", "interactions",
-          "avg_watch_seconds", "total_watch_seconds", "profile_visits", "link_clicks"]
+          "avg_watch_seconds", "total_watch_seconds", "profile_visits", "link_clicks",
+          "follows"]
+# All this reads. Anything more on the token is more than it should hold.
+NEEDED = {"instagram_basic", "instagram_manage_insights", "pages_show_list",
+          "pages_read_engagement", "public_profile", "instagram_business_basic",
+          "instagram_business_manage_insights", "business_management"}
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS assets (
@@ -91,38 +105,54 @@ CREATE TABLE IF NOT EXISTS experiments (
 CREATE TABLE IF NOT EXISTS findings (
     id INTEGER PRIMARY KEY AUTOINCREMENT, noted TEXT, kind TEXT, statement TEXT,
     evidence TEXT, confidence TEXT, source TEXT);
+CREATE TABLE IF NOT EXISTS media (
+    media_id TEXT PRIMARY KEY, permalink TEXT, kind TEXT, posted_at TEXT, caption TEXT,
+    asset_id TEXT, matched_by TEXT, candidates TEXT, first_seen TEXT);
+CREATE TABLE IF NOT EXISTS captions (
+    asset_id TEXT, style TEXT, opening TEXT, body TEXT, written TEXT,
+    PRIMARY KEY (asset_id, opening));
+CREATE TABLE IF NOT EXISTS findings_history (
+    finding_id INTEGER, changed TEXT, field TEXT, old TEXT, new TEXT, why TEXT);
+CREATE TABLE IF NOT EXISTS health (key TEXT PRIMARY KEY, value TEXT, at TEXT);
+CREATE TABLE IF NOT EXISTS account (taken_at TEXT, followers REAL, posts REAL);
+CREATE TABLE IF NOT EXISTS defaults (variable TEXT PRIMARY KEY, arm TEXT, since TEXT);
+CREATE TABLE IF NOT EXISTS decisions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT, variable TEXT, old TEXT, new TEXT,
+    reason TEXT, evidence TEXT, undone TEXT);
 """
-# Where the first ideas came from is written down, so an idea is never
-# mistaken for a result. Every one of these is untested on my own account.
-SEED = [
-    ("hook", ["result first", "question first"], "A reel that opens on the result or the "
-     "most striking number keeps more viewers past three seconds than one that opens on "
-     "a question.", "avg_watch_seconds / seconds"),
-    ("length", ["full", "short"], "A cut of about 30 seconds is watched through more "
-     "often than one of about 55, and sends at least as many people to the profile.",
-     "avg_watch_seconds / seconds, profile_visits"),
-    ("format", ["pick", "called", "receipt", "best"], "Receipts and called-it reels are "
-     "shared more than pick reels; pick reels get more profile visits.",
-     "shares / reach, profile_visits / reach"),
-]
+# Columns added since the first version. An old database gains them in place.
+ADDED = {"assets": {"parts": "TEXT", "facts": "TEXT", "arms": "TEXT", "strategy": "INTEGER"},
+         "snapshots": {"media_id": "TEXT", "bucket": "INTEGER", "follows": "REAL"},
+         "findings": {"category": "TEXT", "area": "TEXT", "url": "TEXT", "collected": "TEXT",
+                      "limitations": "TEXT", "relevance": "TEXT", "hypothesis": "TEXT",
+                      "updated": "TEXT"},
+         "experiments": {"metric": "TEXT", "formats": "TEXT"}}
+
+
+def now():
+    """UTC, without the zone, which is how every time here is kept."""
+    return dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
+
+
+def stamp(when=None):
+    return (when or now()).isoformat(timespec="seconds")
 
 
 def db():
     DB[0].parent.mkdir(parents=True, exist_ok=True)
-    con = sqlite3.connect(DB[0])
+    con = sqlite3.connect(DB[0], timeout=30)
     con.row_factory = sqlite3.Row
     con.executescript(SCHEMA)
-    if not con.execute("SELECT 1 FROM experiments LIMIT 1").fetchone():
-        now = dt.datetime.now().isoformat(timespec="seconds")
-        for variable, arms, hyp, measure in SEED:
-            con.execute("INSERT INTO experiments (opened, variable, arms, hypothesis, measure) "
-                        "VALUES (?, ?, ?, ?, ?)", (now, variable, json.dumps(arms), hyp, measure))
-        con.execute("INSERT INTO findings (noted, kind, statement, evidence, confidence, source) "
-                    "VALUES (?, 'rule', ?, ?, 'held by choice, not by data', 'me')",
-                    (now, "A video says the numbers that matter most to the pick, whichever "
-                     "way they point. A number against the pick is said as the case against.",
-                     "A company selling statistical honesty cannot hide the contrary stat."))
-        con.commit()
+    for table, cols in ADDED.items():
+        have = {r["name"] for r in con.execute(f"PRAGMA table_info({table})")}
+        for col, kind in cols.items():
+            if col not in have:
+                con.execute(f"ALTER TABLE {table} ADD COLUMN {col} {kind}")
+    con.execute("UPDATE snapshots SET media_id = (SELECT reel_id FROM assets WHERE id = asset_id) "
+                "WHERE media_id IS NULL AND asset_id IS NOT NULL")
+    con.commit()
+    import marketing_strategy as strategy
+    strategy.seed(con)
     return con
 
 
@@ -130,84 +160,27 @@ def norm(text):
     return re.sub(r"[^a-z0-9 ]", "", str(text or "").lower())[:60].strip()
 
 
-# What the voice says to carry a viewer from one scene to the next. None of
-# it belongs in a caption someone reads.
-LEADS = ("First up. ", "Now, why. ", "Now check this out. ", "And here's the big one. ",
-         "And the big one. ", "Start here. ", "And get this. ", "So here's the play. ")
-FILLER = (" Let's break it down.", " Over, or under?", " Here's both sides.",
-          " Here's the receipt, and here's why.", " Here's why.", " Here they are.")
-MINE = [(r"\b[Ww]e're\b", "I'm"), (r"\b[Ww]e've\b", "I've"), (r"\b[Ww]e are\b", "I am"),
-        (r"\b[Ww]e were\b", "I was"), (r"\b[Ww]e\b", "I"), (r"\bOur\b", "My"),
-        (r"\bour\b", "my")]
+def note(con, key, value):
+    con.execute("INSERT OR REPLACE INTO health (key, value, at) VALUES (?, ?, ?)",
+                (key, None if value is None else str(value), stamp()))
 
 
-def written(say):
-    """A spoken line as it should read: no lead-in, no shouting, and in my own
-    voice, which is how every other caption on the account is written."""
-    say = re.sub(r"\s*Every pick, graded in public.*$", "", say.strip(), flags=re.S)
-    for lead in LEADS:
-        if say.startswith(lead):
-            say = say[len(lead):]
-    for words in FILLER:
-        say = say.replace(words, "")
-    say = say.replace("!", ".").replace(" percent", "%")
-    for old, new in MINE:
-        say = re.sub(old, new, say)
-    say = say.strip()
-    return say[:1].upper() + say[1:]
+def noted(con, key):
+    row = con.execute("SELECT value FROM health WHERE key = ?", (key,)).fetchone()
+    return row["value"] if row else None
 
 
-def caption(meta):
-    """The caption to post with that video: the call, then every number the
-    video gives for and against it, in the order it gives them.
-
-    It is also how the reel is found again, so the first line has to belong
-    to this video and no other.
-    """
-    parts = [p.strip() for p in (meta.get("parts") or [meta["script"]]) if p and p.strip()]
-    body = [written(p) for p in parts]
-    if meta["format"] == "pick" and len(parts) > 2:
-        call = re.search(r"We're going (.+?)[!.]$", parts[-2] if "graded in public" in parts[-1]
-                         else parts[-1])
-        if call:
-            # "Josh Allen under 1.5 touchdown passes." and then the reasons.
-            body[0] = f"{parts[0].split(',')[0]} {call.group(1)}."
-            at = len(parts) - (2 if "graded in public" in parts[-1] else 1)
-            body[at] = re.sub(r"\s*I'm going .+$", "", body[at])
-    body = [b for b in body if b]
-    teams = [re.sub(r"\W", "", t) for t in str(meta.get("game") or "").split(" at ")]
-    tags = " ".join(["#" + t for t in teams if t and len(teams) == 2]
-                    + ["#NFLProps", "#PlayerProps"])
-    return "\n\n".join(body + [
-        "Every pick is graded in public, win or lose. Full board and the whole record "
-        "at priorline.io (link in bio).", LEGAL, tags])
-
-
-def recaption():
-    """Write the caption again for every video on file, from the script kept
-    beside it. Nothing is rendered and no numbers are touched."""
-    con, n = db(), 0
-    for a in con.execute("SELECT * FROM assets").fetchall():
-        mp4 = Path(a["path"])
-        txt = mp4.with_suffix(".txt")
-        if not txt.exists():
-            continue
-        parts = re.split(r"\n\s*\n", txt.read_text(encoding="utf-8").strip())
-        cap = caption({**dict(a), "parts": parts})
-        con.execute("UPDATE assets SET caption = ? WHERE id = ?", (cap, a["id"]))
-        mp4.with_name(mp4.stem + "-caption.txt").write_text(cap + "\n", encoding="utf-8")
-        n += 1
-    con.commit()
-    con.close()
-    print(f"{n} caption(s) written")
-
+# ---------------------------------------------------------------- the videos
 
 def register(path, meta):
     """Called by the video builder for every video it writes. Never raises: a
     failure here must not cost a rendered video."""
     try:
+        import marketing_strategy as strategy
         path = Path(path)
         script = meta["script"]
+        parts = meta.get("parts") or [script]
+        arms = meta.get("arms") or {}
         m = {"format": meta.get("format", "pick"), "objective": meta.get("objective", ""),
              "player": meta.get("player"), "team": meta.get("team"), "game": meta.get("game"),
              "market": meta.get("market"), "side": meta.get("side"), "tier": meta.get("tier"),
@@ -216,17 +189,23 @@ def register(path, meta):
              "evidence": json.dumps(meta.get("evidence", [])),
              "against": int(meta.get("against", 0)), "voice": meta.get("voice"),
              "music": int(bool(meta.get("music"))), "variants": json.dumps(meta.get("variants", {})),
-             "result": meta.get("result")}
+             "result": meta.get("result"), "parts": json.dumps(parts),
+             "facts": json.dumps(meta.get("facts") or {}), "arms": json.dumps(arms)}
         m["hook"] = re.split(r"(?<=[.!?])\s", script.strip())[0]
         m["words"] = len(script.split())
         m["voice_chars"] = len(script) if meta.get("voice") else 0
-        m["caption"] = caption({**m, "parts": meta.get("parts")})
-        aid = hashlib.sha1(f"{path.name}|{script}".encode()).hexdigest()[:10]
         con = db()
+        m["strategy"] = strategy.version(con)
+        m["caption"] = strategy.caption({**m, "parts": parts, "facts": meta.get("facts") or {}},
+                                        arms.get("caption"), arms.get("cta"))
+        aid = hashlib.sha1(f"{path.name}|{script}".encode()).hexdigest()[:10]
         cols = ["id", "made_at", "path"] + list(m)
-        con.execute(f"INSERT OR REPLACE INTO assets ({', '.join(cols)}) VALUES "
-                    f"({', '.join('?' * len(cols))})",
+        # Rendering the same video again must not untie it from its reel.
+        con.execute(f"INSERT INTO assets ({', '.join(cols)}) VALUES "
+                    f"({', '.join('?' * len(cols))}) ON CONFLICT(id) DO UPDATE SET "
+                    + ", ".join(f"{c} = excluded.{c}" for c in cols[1:]),
                     [aid, dt.datetime.now().isoformat(timespec="seconds"), str(path)] + list(m.values()))
+        keep_caption(con, aid, arms.get("caption") or "detail", m["caption"])
         con.commit()
         con.close()
         path.with_name(path.stem + "-caption.txt").write_text(m["caption"] + "\n", encoding="utf-8")
@@ -234,6 +213,13 @@ def register(path, meta):
     except Exception as err:   # noqa: BLE001
         print(f"  not recorded for the marketing report: {err}")
         return None
+
+
+def keep_caption(con, asset_id, style, text):
+    """Every caption ever written for a video is kept, so a post made with an
+    older one is still found."""
+    con.execute("INSERT OR REPLACE INTO captions (asset_id, style, opening, body, written) "
+                "VALUES (?, ?, ?, ?, ?)", (asset_id, style, norm(text), text, stamp()))
 
 
 def seconds_of(mp4):
@@ -270,11 +256,49 @@ def backfill():
     print(f"{n} video(s) on file")
 
 
+def recaption():
+    """Write the caption again for every video on file. Nothing is rendered,
+    no numbers are touched, and the old caption is kept for matching."""
+    import marketing_strategy as strategy
+    con, n = db(), 0
+    for a in con.execute("SELECT * FROM assets").fetchall():
+        mp4 = Path(a["path"])
+        txt = mp4.with_suffix(".txt")
+        parts = json.loads(a["parts"] or "null")
+        if not parts and txt.exists():
+            parts = re.split(r"\n\s*\n", txt.read_text(encoding="utf-8").strip())
+        if not parts:
+            continue
+        arms = json.loads(a["arms"] or "{}")
+        if a["format"] == "pick" and not arms.get("hook"):
+            # Made before there were versions: these are what today's way is.
+            arms.update(hook="player first", reveal="pick last", length="full")
+        if not arms.get("caption") and not a["reel_id"]:
+            # A video already made takes its caption arms now, in turn.
+            arms.update(strategy.assign(con, a["format"], only=("caption", "cta"), asset=a["id"]))
+        cap = strategy.caption({**dict(a), "parts": parts, "facts": json.loads(a["facts"] or "{}")},
+                               arms.get("caption"), arms.get("cta"))
+        con.execute("UPDATE assets SET caption = ?, parts = ?, arms = ? WHERE id = ?",
+                    (cap, json.dumps(parts), json.dumps(arms), a["id"]))
+        keep_caption(con, a["id"], arms.get("caption") or "detail", cap)
+        if mp4.parent.exists():
+            mp4.with_name(mp4.stem + "-caption.txt").write_text(cap + "\n", encoding="utf-8")
+        n += 1
+    con.commit()
+    con.close()
+    print(f"{n} caption(s) written")
+
+
 def find(con, key):
     key = str(key).strip()
-    row = con.execute("SELECT * FROM assets WHERE id = ? OR reel_url = ? OR path LIKE ?",
-                      (key, key, f"%{key}%")).fetchone()
-    return row
+    return con.execute("SELECT * FROM assets WHERE id = ? OR reel_url = ? OR path LIKE ? "
+                       "ORDER BY made_at DESC", (key, key, f"%{key}%")).fetchone()
+
+
+def short_link(url):
+    """instagram.com/reel/ABC and instagram.com/p/ABC are the same post."""
+    m = re.search(r"instagram\.com/(?:reel|reels|p|tv)/([^/?#]+)", str(url or ""))
+    return m.group(1) if m else str(url or "").rstrip("/")
 
 
 def link(key, url):
@@ -282,21 +306,51 @@ def link(key, url):
     row = find(con, key)
     if not row:
         raise SystemExit(f"nothing on file matches {key}")
-    con.execute("UPDATE assets SET reel_url = ?, posted_at = COALESCE(posted_at, ?) WHERE id = ?",
-                (url, dt.datetime.now().isoformat(timespec="seconds"), row["id"]))
+    con.execute("UPDATE assets SET reel_url = ? WHERE id = ?", (url, row["id"]))
+    for m in con.execute("SELECT * FROM media").fetchall():
+        if short_link(m["permalink"]) == short_link(url):
+            tie(con, m["media_id"], row["id"], "by hand")
     con.commit()
     con.close()
     print(f"{row['id']} ({Path(row['path']).name}) is {url}")
 
 
-def snapshot(con, asset, values, source, taken=None):
-    taken = taken or dt.datetime.now()
+def tie(con, media_id, asset_id, how):
+    """The permanent association. Nothing after this depends on the caption."""
+    m = con.execute("SELECT * FROM media WHERE media_id = ?", (media_id,)).fetchone()
+    con.execute("UPDATE media SET asset_id = ?, matched_by = ?, candidates = NULL "
+                "WHERE media_id = ?", (asset_id, how, media_id))
+    con.execute("UPDATE assets SET reel_id = ?, reel_url = ?, posted_at = ? WHERE id = ?",
+                (media_id, m["permalink"], m["posted_at"], asset_id))
+    con.execute("UPDATE snapshots SET asset_id = ? WHERE media_id = ?", (asset_id, media_id))
+    # Posted under words of my own, not a caption written here: then it is not
+    # a reading of any caption arm, and must not be counted as one.
+    ours = {r["opening"] for r in con.execute("SELECT opening FROM captions WHERE asset_id = ?",
+                                              (asset_id,))}
+    if norm(m["caption"]) not in ours:
+        a = con.execute("SELECT arms FROM assets WHERE id = ?", (asset_id,)).fetchone()
+        arms = json.loads(a["arms"] or "{}")
+        arms.update(caption="own words", cta="own words")
+        con.execute("UPDATE assets SET arms = ? WHERE id = ?", (json.dumps(arms), asset_id))
+
+
+# ------------------------------------------------------------- the numbers
+
+def bucket_for(hours):
+    """The age a snapshot stands for: the last mark the post has passed."""
+    passed = [b for b in BUCKETS if hours >= b]
+    return passed[-1] if passed else 0
+
+
+def snapshot(con, media_id, asset_id, posted_at, values, source, taken=None):
+    taken = taken or now()
     live = None
-    if asset["posted_at"]:
-        live = (taken - dt.datetime.fromisoformat(asset["posted_at"][:19])).total_seconds() / 3600
-    con.execute(f"INSERT INTO snapshots (asset_id, taken_at, hours_live, source, "
-                f"{', '.join(FIELDS)}) VALUES (?, ?, ?, ?, {', '.join('?' * len(FIELDS))})",
-                [asset["id"], taken.isoformat(timespec="seconds"), live, source]
+    if posted_at:
+        live = (taken - dt.datetime.fromisoformat(posted_at[:19])).total_seconds() / 3600
+    con.execute(f"INSERT INTO snapshots (asset_id, media_id, taken_at, hours_live, bucket, source, "
+                f"{', '.join(FIELDS)}) VALUES (?, ?, ?, ?, ?, ?, {', '.join('?' * len(FIELDS))})",
+                [asset_id, media_id, stamp(taken), live,
+                 None if live is None else bucket_for(live), source]
                 + [values.get(f) for f in FIELDS])
 
 
@@ -315,177 +369,570 @@ def read_csv(path):
                     vals[f] = float(row[f]) if row.get(f) not in (None, "") else None
                 except ValueError:
                     vals[f] = None
-            snapshot(con, asset, vals, "typed in")
+            snapshot(con, asset["reel_id"], asset["id"], asset["posted_at"], vals, "typed in")
             done += 1
     con.commit()
     con.close()
     print(f"{done} row(s) read")
 
 
-def graph(path, token, **q):
+# --------------------------------------------------------------- Instagram
+
+class Refused(Exception):
+    def __init__(self, code, message, status=0):
+        super().__init__(message)
+        self.code, self.message, self.status = code, message, status
+
+
+class Busy(Exception):
+    """Close to the hourly allowance. The run stops and the next one carries on."""
+
+
+USED = [0.0]
+
+
+def allowance(headers):
+    """How much of the hourly allowance is gone, as Meta reports it."""
+    worst = 0.0
+    for name in ("x-business-use-case-usage", "x-app-usage"):
+        try:
+            data = json.loads(headers.get(name) or "{}")
+        except ValueError:
+            continue
+        rows = [r for v in data.values() if isinstance(v, list) for r in v] or [data]
+        for r in rows:
+            for k in ("call_count", "total_time", "total_cputime"):
+                if isinstance(r.get(k), (int, float)):
+                    worst = max(worst, float(r[k]))
+    return worst
+
+
+def graph(path, token, tries=3, base=None, **q):
+    """One read, retried when the failure is the kind that passes."""
+    if USED[0] >= BUSY:
+        raise Busy(f"{USED[0]:.0f}% of the hourly allowance used")
     q["access_token"] = token
     # A token made with Instagram Login starts IG and is read from Instagram's
     # own host; one made through a Facebook Page starts EAA and uses Facebook's.
-    host = "https://graph.instagram.com/v21.0" if token.startswith("IG") else GRAPH
+    host = base or (INSTA if token.startswith("IG") else GRAPH)
     req = urllib.request.Request(f"{host}/{path}?{urllib.parse.urlencode(q)}",
                                  headers={"User-Agent": "priorline-marketing"})
-    with urllib.request.urlopen(req, timeout=60) as r:
-        return json.load(r)
-
-
-def pull():
-    f = CACHE / "instagram.json"
-    if not f.exists():
-        raise SystemExit(f"no Instagram token yet. Save {{\"token\", \"ig_user_id\"}} in {f}, "
-                         "or use `import` with numbers typed from the Insights screen.")
-    cfg = json.loads(f.read_text(encoding="utf-8-sig"))
-    con = db()
-    media = graph(f"{cfg['ig_user_id']}/media", cfg["token"], limit=50,
-                  fields="id,caption,media_product_type,permalink,timestamp").get("data", [])
-    by_caption = {norm(a["caption"]): a for a in con.execute("SELECT * FROM assets")}
-    read = 0
-    for m in media:
-        asset = con.execute("SELECT * FROM assets WHERE reel_id = ? OR reel_url = ?",
-                            (m["id"], m.get("permalink"))).fetchone() \
-            or by_caption.get(norm(m.get("caption")))
-        if not asset:
-            continue
-        con.execute("UPDATE assets SET reel_id = ?, reel_url = ?, posted_at = ? WHERE id = ?",
-                    (m["id"], m.get("permalink"), m["timestamp"][:19], asset["id"]))
-        asset = con.execute("SELECT * FROM assets WHERE id = ?", (asset["id"],)).fetchone()
-        vals, missing = {}, []
-        for metric, name in METRICS.items():
+    for n in range(tries):
+        last = n == tries - 1
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r:
+                USED[0] = max(USED[0], allowance(r.headers))
+                return json.load(r)
+        except urllib.error.HTTPError as e:
             try:
-                d = graph(f"{m['id']}/insights", cfg["token"], metric=metric)["data"]
-                v = d[0].get("values", [{}])[0].get("value") if d else None
-                if v is None and d:
-                    v = d[0].get("total_value", {}).get("value")
-                # Watch times come back in milliseconds.
-                vals[name] = v / 1000 if v is not None and "watch" in name else v
-            except (urllib.error.HTTPError, KeyError, IndexError):
-                missing.append(metric)
-        snapshot(con, asset, vals, "instagram")
-        read += 1
-        if missing:
-            print(f"  {Path(asset['path']).name}: Instagram would not give {', '.join(missing)}")
-    con.commit()
-    print(f"{read} of {len(media)} recent posts matched a video and were read")
+                err = json.load(e).get("error", {})
+            except ValueError:
+                err = {}
+            code = err.get("code")
+            # Server faults and the rate-limit codes pass; a refusal does not.
+            if (e.code >= 500 or code in (1, 2, 4, 17, 32, 613)) and not last:
+                time.sleep(WAIT[0] * 4 ** n)
+                continue
+            raise Refused(code, err.get("message") or str(e), e.code) from None
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            if not last:
+                time.sleep(WAIT[0] * 4 ** n)
+                continue
+            raise Refused(None, f"could not reach Instagram: {e}") from None
 
 
-def latest(con):
-    """Each posted video with its most recent numbers."""
-    return con.execute("""
-        SELECT a.*, s.* FROM assets a JOIN snapshots s ON s.asset_id = a.id
-        WHERE s.taken_at = (SELECT MAX(taken_at) FROM snapshots WHERE asset_id = a.id)
-    """).fetchall()
+def config():
+    f = TOKEN[0]
+    if not f.exists():
+        return None
+    cfg = json.loads(f.read_text(encoding="utf-8-sig"))
+    cfg["token"] = str(cfg.get("token", "")).strip()
+    return cfg if cfg["token"] and cfg.get("ig_user_id") else None
 
 
-def rate(rows, top, bottom):
-    vals = [r[top] / r[bottom] for r in rows if r[top] is not None and r[bottom]]
-    return (statistics.median(vals), len(vals)) if vals else (None, 0)
+def folder_day(path):
+    m = re.match(r"(\d{4}-\d{2}-\d{2})", Path(path).parent.name)
+    return dt.date.fromisoformat(m.group(1)) if m else None
 
 
-def report():
+def existed(asset):
+    """When the video file came to exist, in UTC. A reel cannot be a video
+    that was made after it was posted."""
+    made = dt.datetime.fromisoformat(asset["made_at"][:19]).astimezone(dt.timezone.utc)
+    made = made.replace(tzinfo=None)
+    if asset["voice"] == "unknown":
+        # Read back from disk long after it was made: the file knows better.
+        try:
+            made = min(made, dt.datetime.fromtimestamp(
+                Path(asset["path"]).stat().st_mtime, dt.timezone.utc).replace(tzinfo=None))
+        except OSError:
+            pass
+    return made
+
+
+def candidates(con, m):
+    """Videos this post could be, when nothing ties it for certain."""
+    posted = dt.datetime.fromisoformat(m["posted_at"])
+    text = norm_all(m["caption"])
+    taken = {r["asset_id"] for r in con.execute(
+        "SELECT asset_id FROM media WHERE asset_id IS NOT NULL")}
+    out = {}
+    for a in con.execute("SELECT * FROM assets ORDER BY made_at").fetchall():
+        if a["id"] in taken or existed(a) > posted + dt.timedelta(minutes=10):
+            continue
+        day = folder_day(a["path"])
+        if day is None or not -4 <= (posted.date() - day).days <= 6:
+            continue
+        if a["format"] in ("pick", "called"):
+            said = a["player"] and norm_all(a["player"]) in text
+        elif a["format"] == "receipt":
+            said = "receipt" in text and (not a["result"] or norm_all(a["result"]) in text)
+        else:
+            said = False
+        if said:
+            out[a["path"]] = a          # the latest render of one file stands for it
+    return list(out.values())
+
+
+def norm_all(text):
+    return re.sub(r"[^a-z0-9 ]", "", str(text or "").lower())
+
+
+def match(con, m):
+    """Tie a post to its video, or say why it cannot be done. Never a guess."""
+    if m["asset_id"]:
+        return m["asset_id"]
+    code = short_link(m["permalink"])
+    for a in con.execute("SELECT * FROM assets WHERE reel_id = ? OR reel_url IS NOT NULL",
+                         (m["media_id"],)).fetchall():
+        if a["reel_id"] == m["media_id"] or short_link(a["reel_url"]) == code:
+            tie(con, m["media_id"], a["id"], "by hand")
+            return a["id"]
+    opening = norm(m["caption"])
+    rows = con.execute("SELECT DISTINCT asset_id FROM captions WHERE opening = ?",
+                       (opening,)).fetchall() if opening else []
+    if len(rows) == 1:
+        tie(con, m["media_id"], rows[0]["asset_id"], "its caption")
+        return rows[0]["asset_id"]
+    if m["kind"] != "REELS":
+        return None
+    could = candidates(con, m)
+    if len(could) == 1:
+        tie(con, m["media_id"], could[0]["id"], "player and date")
+        return could[0]["id"]
+    con.execute("UPDATE media SET candidates = ? WHERE media_id = ?",
+                (json.dumps([a["id"] for a in could]), m["media_id"]))
+    return None
+
+
+def due(con, media_id, hours):
+    """Whether this post needs its numbers read now: once at each age."""
+    b = bucket_for(hours)
+    last = con.execute("SELECT taken_at FROM snapshots WHERE media_id = ? AND bucket = ? "
+                       "ORDER BY taken_at DESC", (media_id, b)).fetchone()
+    if not last:
+        return True
+    # Past the last mark a post is still read, once a week.
+    return b == BUCKETS[-1] and (now() - dt.datetime.fromisoformat(last["taken_at"])).days >= 7
+
+
+def insights(cfg, m):
+    vals, refused = {}, []
+    for metric, name in METRICS.items():
+        try:
+            d = graph(f"{m['media_id']}/insights", cfg["token"], metric=metric)["data"]
+            v = d[0].get("values", [{}])[0].get("value") if d else None
+            if v is None and d:
+                v = d[0].get("total_value", {}).get("value")
+            # Watch times come back in milliseconds.
+            vals[name] = v / 1000 if v is not None and "watch" in name else v
+        except Refused as r:
+            refused.append(metric)
+            if r.code in (10, 190, 200):
+                break                    # no permission: the rest will say the same
+        except (KeyError, IndexError):
+            refused.append(metric)
+    return vals, refused
+
+
+def collect(quiet=False):
+    """One read of the account. Safe to run every hour: it keeps a post's
+    numbers once at each age and does nothing when nothing is due."""
+    say = (lambda *a: None) if quiet else print
     con = db()
-    made = con.execute("SELECT * FROM assets ORDER BY made_at").fetchall()
-    rows = latest(con)
-    out = [f"# Marketing read, {dt.date.today().isoformat()}", ""]
-    out.append(f"{len(made)} videos made, {sum(1 for a in made if a['reel_url'])} tied to a "
-               f"posted reel, {len(rows)} with numbers.")
-    chars = sum(a["voice_chars"] or 0 for a in made)
-    out.append(f"Voice used: about {chars:,} characters.")
-    out += ["", "## What was made", "", "| Format | Videos | Median seconds | With a case against |",
-            "|---|---|---|---|"]
-    for fmt in sorted({a["format"] for a in made}):
-        g = [a for a in made if a["format"] == fmt]
-        secs = [a["seconds"] for a in g if a["seconds"]]
-        out.append(f"| {fmt} | {len(g)} | {statistics.median(secs):.0f} | "
-                   f"{sum(1 for a in g if a['against'])} |" if secs else f"| {fmt} | {len(g)} | - | - |")
-    out += ["", "## How it did", ""]
-    if not rows:
-        out.append("Nothing posted has numbers yet. Run `pull` once the Instagram token is "
-                   "saved, or `import` a CSV typed from the Insights screen.")
-    else:
-        out += ["| Cut by | Arm | Posts | Watched through | Shares per 1,000 reached | "
-                "Profile visits per 1,000 reached |", "|---|---|---|---|---|---|"]
-        cuts = {"format": lambda r: r["format"],
-                "length": lambda r: "short" if (r["seconds"] or 99) < 40 else "full",
-                "case against": lambda r: "said" if r["against"] else "none"}
-        for name, key in cuts.items():
-            for arm in sorted({key(r) for r in rows}):
-                g = [r for r in rows if key(r) == arm]
-                w, _ = rate(g, "avg_watch_seconds", "seconds")
-                s, _ = rate(g, "shares", "reach")
-                v, _ = rate(g, "profile_visits", "reach")
-                few = " (too few to read)" if len(g) < MIN_ARM else ""
-                out.append(f"| {name} | {arm}{few} | {len(g)} | "
-                           f"{'-' if w is None else f'{w:.0%}'} | "
-                           f"{'-' if s is None else f'{1000 * s:.1f}'} | "
-                           f"{'-' if v is None else f'{1000 * v:.1f}'} |")
-        out += ["", f"An arm with fewer than {MIN_ARM} posts is shown and not compared. Medians, "
-                "because one reel that travels would otherwise be the whole average. Views are "
-                "not on this table on purpose: a pick on a famous player is seen more whatever "
-                "the video does."]
-    out += ["", "## Experiments", ""]
-    for e in con.execute("SELECT * FROM experiments ORDER BY id"):
-        out.append(f"- **{e['variable']}** ({e['status']}): {e['hypothesis']} "
-                   f"Arms: {', '.join(json.loads(e['arms']))}. Read on: {e['measure']}."
-                   + (f" Verdict: {e['verdict']}" if e["verdict"] else ""))
-    out += ["", "## What is held to be true", ""]
-    for f in con.execute("SELECT * FROM findings ORDER BY id"):
-        out.append(f"- {f['statement']} ({f['confidence']}; {f['source']})")
+    cfg = config()
+    if not cfg:
+        note(con, "api", "no token saved")
+        con.commit()
+        say(f"no Instagram token yet. Save {{\"token\", \"ig_user_id\"}} in {TOKEN[0]}, "
+            "or use `import` with numbers typed from the Insights screen.")
+        return alerts(con, say)
+    try:
+        me = graph(str(cfg["ig_user_id"]), cfg["token"],
+                   fields="followers_count,media_count,username")
+        con.execute("INSERT INTO account (taken_at, followers, posts) VALUES (?, ?, ?)",
+                    (stamp(), me.get("followers_count"), me.get("media_count")))
+        posts = graph(f"{cfg['ig_user_id']}/media", cfg["token"], limit=50,
+                      fields="id,caption,media_product_type,permalink,timestamp,"
+                             "like_count,comments_count").get("data", [])
+    except Busy as b:
+        note(con, "api", f"paused: {b}")
+        con.commit()
+        return alerts(con, say)
+    except Refused as r:
+        dead = r.code == 190
+        note(con, "api", ("token no longer works: " if dead else "refused: ") + r.message)
+        if dead:
+            note(con, "token_dead", stamp())
+        con.commit()
+        say(f"Instagram would not answer: {r.message}")
+        return alerts(con, say)
+    note(con, "token_dead", None)
+    token_state(con, cfg)
+    read = held = 0
+    for p in posts:
+        posted = p["timestamp"][:19]
+        con.execute("INSERT INTO media (media_id, permalink, kind, posted_at, caption, first_seen) "
+                    "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(media_id) DO UPDATE SET "
+                    "caption = excluded.caption, permalink = excluded.permalink",
+                    (p["id"], p.get("permalink"), p.get("media_product_type"), posted,
+                     p.get("caption"), stamp()))
+        m = con.execute("SELECT * FROM media WHERE media_id = ?", (p["id"],)).fetchone()
+        asset_id = match(con, m)
+        hours = (now() - dt.datetime.fromisoformat(posted)).total_seconds() / 3600
+        if not due(con, p["id"], hours):
+            continue
+        try:
+            vals, refused = insights(cfg, m)
+        except Busy:
+            held += 1
+            continue
+        source = "instagram"
+        if vals.get("likes") is None and p.get("like_count") is not None:
+            # No insights for this one: what the post itself shows is still kept.
+            vals.update(likes=p.get("like_count"), comments=p.get("comments_count"))
+            source = "instagram, likes and comments only"
+        snapshot(con, p["id"], asset_id, posted, vals, source)
+        read += 1
+    note(con, "api", "ok")
+    note(con, "last_read", stamp())
+    note(con, "allowance_used", f"{USED[0]:.0f}")
+    con.commit()
+    loose = con.execute("SELECT COUNT(*) c FROM media WHERE asset_id IS NULL AND kind = 'REELS'"
+                        ).fetchone()["c"]
+    say(f"{len(posts)} posts on the account, {read} read at a new age"
+        + (f", {held} held for the next run" if held else "")
+        + (f", {loose} reel(s) not tied to a video (see `unmatched`)" if loose else ""))
+    try:
+        backup(quiet=True)
+    except OSError as err:
+        note(con, "backup", f"failed: {err}")
+        con.commit()
+    return alerts(con, say)
+
+
+def token_state(con, cfg):
+    """What the token may do and, where it can be known, when it ends."""
+    tok = cfg["token"]
+    mark = hashlib.sha1(tok.encode()).hexdigest()[:12]
+    if noted(con, "token_mark") != mark:
+        note(con, "token_mark", mark)
+        note(con, "token_since", stamp())
+        note(con, "token_expires", None)
+    note(con, "token_kind", "Instagram Login" if tok.startswith("IG") else "Facebook Login")
+    if tok.startswith("IG"):
+        return
+    try:
+        granted = {p["permission"] for p in graph("me/permissions", tok).get("data", [])
+                   if p.get("status") == "granted"}
+        note(con, "scopes", ", ".join(sorted(granted)))
+        note(con, "scopes_extra", ", ".join(sorted(granted - NEEDED)))
+    except (Refused, Busy):
+        pass
+    if cfg.get("app_id") and cfg.get("app_secret"):
+        try:
+            d = graph("debug_token", f"{cfg['app_id']}|{cfg['app_secret']}",
+                      input_token=tok).get("data", {})
+            if d.get("expires_at"):
+                note(con, "token_expires", stamp(dt.datetime.fromtimestamp(
+                    d["expires_at"], dt.timezone.utc).replace(tzinfo=None)))
+            elif d.get("is_valid"):
+                note(con, "token_expires", "never")
+        except (Refused, Busy):
+            pass
+
+
+def renew():
+    """A new long-lived token by the supported route for the kind in use."""
+    cfg = config()
+    if not cfg:
+        raise SystemExit("no token saved")
+    con = db()
+    tok = cfg["token"]
+    try:
+        if tok.startswith("IG"):
+            got = graph("refresh_access_token", tok, base="https://graph.instagram.com",
+                        grant_type="ig_refresh_token")
+        elif cfg.get("app_id") and cfg.get("app_secret"):
+            q = urllib.parse.urlencode({"grant_type": "fb_exchange_token",
+                                        "client_id": cfg["app_id"],
+                                        "client_secret": cfg["app_secret"],
+                                        "fb_exchange_token": tok})
+            with urllib.request.urlopen(f"{GRAPH}/oauth/access_token?{q}", timeout=60) as r:
+                got = json.load(r)
+        else:
+            print("This token was made through a Facebook Page, and renewing one of those "
+                  "needs the app's id and secret.\nAdd \"app_id\" and \"app_secret\" to "
+                  f"{TOKEN[0]} (App settings, Basic, in the Meta dashboard) and run this again.")
+            return False
+    except (Refused, urllib.error.HTTPError) as err:
+        print(f"not renewed: {getattr(err, 'message', err)}")
+        return False
+    raw = json.loads(TOKEN[0].read_text(encoding="utf-8-sig"))
+    raw["token"] = got["access_token"]
+    TOKEN[0].write_text(json.dumps(raw, indent=1), encoding="utf-8")
+    note(con, "token_mark", hashlib.sha1(got["access_token"].encode()).hexdigest()[:12])
+    note(con, "token_since", stamp())
+    if got.get("expires_in"):
+        note(con, "token_expires", stamp(now() + dt.timedelta(seconds=int(got["expires_in"]))))
+    con.commit()
+    print("token renewed" + (f", good for {int(got['expires_in']) // 86400} days"
+                             if got.get("expires_in") else ""))
+    return True
+
+
+def days_left(con):
+    ends = noted(con, "token_expires")
+    if not ends or ends == "never":
+        return None
+    return (dt.datetime.fromisoformat(ends) - now()).total_seconds() / 86400
+
+
+def alerts(con, say=print):
+    """Anything I have to do something about, written where I will see it: a
+    file at the top of the Drive outbox, gone again when the problem is."""
+    lines = []
+    api = noted(con, "api") or "never run"
+    if api != "ok":
+        lines.append(f"Instagram numbers are not being read: {api}.")
+    left = days_left(con)
+    if left is not None and left < 10:
+        lines.append(f"The Instagram token ends in {max(left, 0):.0f} day(s). Run "
+                     "`python scripts/marketing_intel.py renew`.")
+    elif left is None and noted(con, "token_expires") != "never" and api == "ok":
+        since = noted(con, "token_since")
+        age = (now() - dt.datetime.fromisoformat(since)).days if since else 0
+        if noted(con, "token_kind") == "Facebook Login" and age >= 45:
+            lines.append(f"The Instagram token is {age} days old and its end date cannot be "
+                         "read. Long-lived ones last about 60. Make a new one, or add app_id "
+                         "and app_secret so it renews itself.")
+    extra = noted(con, "scopes_extra")
+    if extra:
+        lines.append(f"The token can do more than read numbers ({extra}). Make the next one "
+                     "without those.")
+    loose = con.execute("SELECT COUNT(*) c FROM media WHERE asset_id IS NULL AND kind = 'REELS' "
+                        "AND candidates IS NOT NULL AND candidates != '[]'").fetchone()["c"]
+    if loose:
+        lines.append(f"{loose} reel(s) could be more than one video. Run "
+                     "`python scripts/marketing_intel.py unmatched` and `link` them.")
+    note(con, "alerts", json.dumps(lines))
+    con.commit()
+    try:
+        import post_outbox
+        box = post_outbox.where() if OUTBOX[0] else None
+        if box and box.exists():
+            f = box / "MARKETING NEEDS YOU.txt"
+            if lines:
+                f.write_text("\n\n".join(lines) + "\n", encoding="utf-8")
+            elif f.exists():
+                f.unlink()
+    except Exception:   # noqa: BLE001
+        pass
+    for line in lines:
+        say("  ! " + line)
+    return lines
+
+
+def auto_renew(quiet=False):
+    """Renew without being asked when the end is near and it can be done."""
+    con, cfg = db(), config()
+    if not cfg:
+        return
+    left = days_left(con)
+    since = noted(con, "token_since")
+    age = (now() - dt.datetime.fromisoformat(since)).days if since else 0
+    can = cfg["token"].startswith("IG") or (cfg.get("app_id") and cfg.get("app_secret"))
+    # An Instagram Login token says its end only when renewed, and may be
+    # renewed once it is a day old.
+    if can and ((left is not None and left < 10) or (left is None and age >= 1
+                                                     and noted(con, "token_expires") != "never")):
+        con.close()
+        renew()
+
+
+def backup(quiet=False):
+    """A dated copy of the record on Drive, and the last fourteen kept."""
+    import post_outbox
+    box = post_outbox.where()
+    if box is None:
+        raise OSError("no Drive folder found")
+    out = box.parent / "PriorLine Marketing Record"
+    out.mkdir(parents=True, exist_ok=True)
+    target = out / f"marketing-{dt.date.today().isoformat()}.db"
+    src = sqlite3.connect(DB[0])
+    dst = sqlite3.connect(target)
+    with dst:
+        src.backup(dst)
+    dst.close()
+    src.close()
+    for old in sorted(out.glob("marketing-*.db"))[:-14]:
+        old.unlink()
+    know = ROOT / "marketing" / "knowledge.md"
+    if know.exists():
+        shutil.copy2(know, out / know.name)
+    con = db()
+    note(con, "backup", f"{stamp()} to {target}")
+    con.commit()
     con.close()
-    REPORTS.mkdir(parents=True, exist_ok=True)
-    path = REPORTS / f"{dt.date.today().isoformat()}.md"
-    path.write_text("\n".join(out) + "\n", encoding="utf-8")
-    print("\n".join(out))
-    print(f"\nwritten to {path}")
+    if not quiet:
+        print(f"record copied to {target}")
+    return target
+
+
+def unmatched():
+    con = db()
+    rows = con.execute("SELECT * FROM media WHERE asset_id IS NULL ORDER BY posted_at DESC").fetchall()
+    if not rows:
+        print("every post on the account is tied to a video, or is not a reel")
+    for m in rows:
+        print(f"{m['posted_at'][:16]}  {m['kind'] or '?':<5} {m['permalink']}")
+        print(f"    {(m['caption'] or '').splitlines()[0][:90] if m['caption'] else ''}")
+        for aid in json.loads(m["candidates"] or "[]"):
+            a = con.execute("SELECT * FROM assets WHERE id = ?", (aid,)).fetchone()
+            print(f"    could be {aid}  {Path(a['path']).parent.name}/{Path(a['path']).name}")
+    con.close()
+
+
+def health():
+    con = db()
+    for key, label in (("api", "Instagram"), ("last_read", "last read (UTC)"),
+                       ("token_kind", "token"), ("token_since", "token saved (UTC)"),
+                       ("token_expires", "token ends (UTC)"), ("scopes", "may do"),
+                       ("allowance_used", "hourly allowance used, %"), ("backup", "last backup")):
+        print(f"{label:<28} {noted(con, key) or 'not known'}")
+    row = con.execute("SELECT * FROM account ORDER BY taken_at DESC").fetchone()
+    if row:
+        print(f"{'followers':<28} {row['followers']:.0f}")
+    alerts(con)
+    con.close()
+
+
+def schedule():
+    """The hourly task on this machine. Printed, not run, so I can see it."""
+    exe = Path(sys.executable).with_name("pythonw.exe")
+    exe = exe if exe.exists() else Path(sys.executable)
+    cmd = f'\\"{exe}\\" \\"{Path(__file__).resolve()}\\" collect --quiet'
+    print('schtasks /Create /F /SC HOURLY /TN "PriorLine marketing collect" /TR "' + cmd + '"')
 
 
 def selftest():
     import tempfile
+    import marketing_strategy as strategy
+    global REPORTS
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
-        DB[0] = Path(tmp) / "t.db"
-        mp4 = Path(tmp) / "video-01-test-player.mp4"
+        tmp = Path(tmp)
+        DB[0] = tmp / "t.db"
+        TOKEN[0] = tmp / "none.json"
+        day = dt.date.today().isoformat()
+        OUTBOX[0] = False
+        (tmp / f"{day}-test").mkdir()
+        mp4 = tmp / f"{day}-test" / "video-01-test-player.mp4"
         mp4.write_bytes(b"")
-        aid = register(mp4, {"format": "pick", "script": "Test Player, on Sunday! Over, or under?",
-                             "player": "Test Player", "seconds": 50, "voice": "x", "against": 1})
-        assert aid and mp4.with_name("video-01-test-player-caption.txt").exists()
-        link(aid, "https://instagram.com/reel/abc")
-        f = Path(tmp) / "n.csv"
-        f.write_text("asset,views,reach,shares,avg_watch_seconds,profile_visits\n"
-                     f"{aid},1000,800,8,25,12\nnobody,1,1,1,1,1\n", encoding="utf-8")
-        read_csv(f)
+        parts = ["Test Player, on Sunday! The book says 3.5 catches. Over, or under? Let's break it down.",
+                 "First up. Player gets 20 percent of the targets.",
+                 "The case against. The defence allows the fewest catches. We still like the over.",
+                 "So here's the play. Our number is 4.4, the line is 3.5. We're going over 3.5 catches!",
+                 "Every pick, graded in public, win or lose, at prior line dot I O."]
+        aid = register(mp4, {"format": "pick", "script": " ".join(parts), "parts": parts,
+                             "player": "Test Player", "seconds": 50, "voice": "x", "against": 1,
+                             "game": "Bears at Lions", "arms": {"caption": "short", "cta": "record"}})
+        cap = mp4.with_name("video-01-test-player-caption.txt").read_text(encoding="utf-8")
+        assert aid and cap.startswith("Test Player over 3.5 catches."), cap
+        assert " I " not in cap and "!" not in cap and LEGAL in cap and "fewest catches" in cap
         con = db()
-        rows = latest(con)
-        assert len(rows) == 1 and rows[0]["views"] == 1000
-        assert rate(rows, "avg_watch_seconds", "seconds") == (0.5, 1)
-        assert norm("Didn't think Saquon!") == "didnt think saquon"
+        # A post with an edited caption, found by player and date and then kept.
+        con.execute("INSERT INTO media (media_id, permalink, kind, posted_at, caption, first_seen) "
+                    "VALUES ('m1', 'https://www.instagram.com/reel/abc/', 'REELS', ?, "
+                    "'Test Player goes over. My own words.', ?)",
+                    (stamp(now() + dt.timedelta(hours=1)), stamp()))
+        m = con.execute("SELECT * FROM media WHERE media_id = 'm1'").fetchone()
+        assert match(con, m) == aid
+        con.execute("UPDATE media SET caption = 'changed again' WHERE media_id = 'm1'")
+        m = con.execute("SELECT * FROM media WHERE media_id = 'm1'").fetchone()
+        assert match(con, m) == aid and m["matched_by"] == "player and date"
+        con.commit()
+        # Two videos that could both be the post: neither is taken.
+        for n in (2, 3):
+            f = tmp / f"{day}-test{n}"
+            f.mkdir()
+            (f / "video-01-other-player.mp4").write_bytes(b"")
+            register(f / "video-01-other-player.mp4",
+                     {"format": "pick", "script": f"Other Player {n}", "player": "Other Player",
+                      "seconds": 40, "voice": "x"})
+        con.execute("INSERT INTO media (media_id, permalink, kind, posted_at, caption, first_seen) "
+                    "VALUES ('m2', 'https://www.instagram.com/reel/def/', 'REELS', ?, "
+                    "'Other Player under', ?)", (stamp(now() + dt.timedelta(hours=1)), stamp()))
+        m = con.execute("SELECT * FROM media WHERE media_id = 'm2'").fetchone()
+        assert match(con, m) is None
+        assert len(json.loads(con.execute("SELECT candidates FROM media WHERE media_id = 'm2'"
+                                          ).fetchone()[0])) == 2
+        # Numbers once at each age.
+        posted = stamp(now() - dt.timedelta(hours=30))
+        assert bucket_for(0.5) == 0 and bucket_for(30) == 24 and bucket_for(9999) == 720
+        assert due(con, "m1", 30)
+        snapshot(con, "m1", aid, posted, {"views": 1000, "reach": 800, "avg_watch_seconds": 25}, "t")
+        assert not due(con, "m1", 30) and due(con, "m1", 80)
+        con.commit()
+        # A failure that passes is retried; a refusal is not.
+        calls = []
+
+        def fake(req, timeout=0):
+            calls.append(1)
+            if len(calls) < 3:
+                raise urllib.error.URLError("down")
+            raise urllib.error.HTTPError(req.full_url, 400, "no", {}, __import__("io").BytesIO(
+                b'{"error": {"code": 10, "message": "no permission"}}'))
+        real, urllib.request.urlopen, WAIT[0] = urllib.request.urlopen, fake, 0.0
+        try:
+            graph("x", "EAAtest")
+            raise AssertionError("should have been refused")
+        except Refused as r:
+            assert r.code == 10 and len(calls) == 3
+        finally:
+            urllib.request.urlopen = real
+        assert allowance({"x-business-use-case-usage":
+                          '{"1": [{"call_count": 12, "total_time": 85}]}'}) == 85
+        assert collect(quiet=True) and noted(db(), "api") == "no token saved"
         con.close()
-        global REPORTS
-        REPORTS = Path(tmp)
-        report()
+        REPORTS = tmp
+        strategy.REPORTS = tmp
+        strategy.selftest(tmp)
     print("\nselftest passed")
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for name in ("backfill", "captions", "list", "pull", "report", "selftest"):
+    for name in ("backfill", "captions", "list", "pull", "selftest", "health", "renew",
+                 "unmatched", "backup", "schedule"):
         sub.add_parser(name)
+    p = sub.add_parser("collect")
+    p.add_argument("--quiet", action="store_true")
     p = sub.add_parser("link")
     p.add_argument("asset")
     p.add_argument("url")
     p = sub.add_parser("import")
     p.add_argument("file")
-    p = sub.add_parser("experiment")
-    p.add_argument("action", choices=["add", "list", "close"])
-    p.add_argument("--variable")
-    p.add_argument("--arms", help="comma separated")
-    p.add_argument("--hypothesis")
-    p.add_argument("--measure", default="")
-    p.add_argument("--id", type=int)
-    p.add_argument("--verdict")
     a = ap.parse_args()
     if a.cmd == "backfill":
         backfill()
@@ -500,27 +947,36 @@ def main():
         link(a.asset, a.url)
     elif a.cmd == "import":
         read_csv(a.file)
-    elif a.cmd == "pull":
-        pull()
-    elif a.cmd == "report":
-        report()
+    elif a.cmd in ("collect", "pull"):
+        quiet = getattr(a, "quiet", False)
+        try:
+            auto_renew(quiet)
+            collect(quiet)
+        except Exception as err:   # noqa: BLE001
+            # The hourly task has no screen. What went wrong is kept where the
+            # dashboard and the outbox note will show it.
+            con = db()
+            note(con, "api", f"the collector failed: {err}")
+            con.commit()
+            alerts(con, (lambda *x: None) if quiet else print)
+            if not quiet:
+                raise
+    elif a.cmd == "health":
+        health()
+    elif a.cmd == "renew":
+        renew()
+    elif a.cmd == "unmatched":
+        unmatched()
+    elif a.cmd == "backup":
+        backup()
+    elif a.cmd == "schedule":
+        schedule()
     elif a.cmd == "selftest":
         selftest()
-    elif a.cmd == "experiment":
-        con = db()
-        now = dt.datetime.now().isoformat(timespec="seconds")
-        if a.action == "add":
-            con.execute("INSERT INTO experiments (opened, variable, arms, hypothesis, measure) "
-                        "VALUES (?, ?, ?, ?, ?)",
-                        (now, a.variable, json.dumps([x.strip() for x in a.arms.split(",")]),
-                         a.hypothesis, a.measure))
-        elif a.action == "close":
-            con.execute("UPDATE experiments SET status = 'closed', closed = ?, verdict = ? "
-                        "WHERE id = ?", (now, a.verdict, a.id))
-        con.commit()
-        for e in con.execute("SELECT * FROM experiments ORDER BY id"):
-            print(f"{e['id']}  {e['status']:<6} {e['variable']}: {e['hypothesis']}")
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    # marketing_strategy imports this file by name. Run as a script it must be
+    # the same module, not a second copy with its own settings.
+    sys.modules["marketing_intel"] = sys.modules["__main__"]
+    main()

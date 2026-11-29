@@ -58,6 +58,7 @@ import build_posts as bp
 import post_art as art
 import post_depth as deep
 import marketing_intel as intel
+import marketing_strategy as strategy
 import post_outbox
 import post_sound as snd
 
@@ -902,18 +903,42 @@ def rules(p):
                     "suffix": "%", "label": "OF THESE HAVE COME IN",
                     "sub": "231 TOUCHDOWN PICKS, TWO SEASONS",
                     "say": f"We gave this one a {100 * p['chance']:.0f} percent chance. Touchdown "
-                           "picks we rate at 60 or better have come in 65 percent of the time."})
+                           "picks we rate at 60 or better have come in 65 percent of the time, "
+                           "on 231 picks over two seasons."})
     return out
 
 
-def script(p, occasion, handle, season):
-    """The parts in order: what is drawn, and what is said over it."""
+def script(p, occasion, handle, season, arms=None):
+    """The parts in order: what is drawn, and what is said over it.
+
+    `arms` are the versions being tried against each other (see
+    marketing_strategy.py): which sentence the video opens on, whether the
+    pick is said first or last, and the long or the short cut. None of them
+    changes which numbers are said or drops the one against the pick.
+    """
+    arms = arms or {}
     name, unit = p["player_name"], SAY_UNIT[p["market_code"]]
     line, side = bp.num(p["line"]), p["side"]
-    parts = [("open", None, f"{name}, {occasion}! The book says {line} {unit}. "
-              f"Over, or under? Let's break it down.")]
     story, contra = sift(deep.beats(p, season), side)
     story = story[:1] + rules(p) + story[1:]
+    # Opening on a number means the first number of the fixed order, whichever
+    # way it points. It is never the most flattering one.
+    opened_on, after = None, ""
+    if arms.get("hook") == "number first" and story:
+        bits = strategy.sentences(story[0]["say"])
+        opened_on, after = bits[0], " ".join(bits[1:])
+    p["_lead"] = opened_on
+    first = arms.get("reveal") == "pick first"
+    if first:
+        said = (f"We have {name} {side} {line} {unit}, {occasion}. Here's the case."
+                if opened_on else
+                f"{name}, {occasion}. We have the {side}, {line} {unit}. Here's why.")
+    else:
+        said = (f"So. {name}, {occasion}. The book says {line} {unit}. Over, or under?"
+                if opened_on else
+                f"{name}, {occasion}! The book says {line} {unit}. "
+                f"Over, or under? Let's break it down.")
+    parts = [("open", None, (opened_on + " " if opened_on else "") + said)]
     torn = split_decision(p, story, contra)
     if torn:
         parts.append(("ten", None, torn))
@@ -937,6 +962,9 @@ def script(p, occasion, handle, season):
         if n == len(story) - 1 and n > 0 and leans(b, side) > 0:
             lead = "And here's the big one. "
         say = b["say"]
+        if n == 0 and opened_on:
+            # Already said in the opening line. The scene keeps the rest.
+            say, lead = after or say, ""
         if lead and say.startswith(("And ", "On the other side, ")):
             say = say.split(" ", 1)[1] if say.startswith("And ") else say[len("On the other side, "):]
             say = say[0].upper() + say[1:]
@@ -962,25 +990,62 @@ def script(p, occasion, handle, season):
     if vals and not strong and hit / len(vals) >= 0.6:
         parts.append(("ten", None, f"And get this. He's gone {side} {line} in {hit} "
                       f"of his last {len(vals)} games."))
-    parts.append(("pick", None, f"So here's the play. Our number is {p['prior']:.1f}, "
-                  f"the line is {line}. We're going {side} {line} {unit}!"))
+    if first:
+        parts.append(("pick", None, f"So that's the play. Our number is {p['prior']:.1f}, "
+                      f"the line is {line}. {side.capitalize()} {line} {unit}!"))
+    else:
+        parts.append(("pick", None, f"So here's the play. Our number is {p['prior']:.1f}, "
+                      f"the line is {line}. We're going {side} {line} {unit}!"))
     parts.append(("end", None, END))
+    if arms.get("length") == "short":
+        parts = shortened(parts)
     return parts
+
+
+def shortened(parts):
+    """The cut of about thirty seconds: the opening, one number, the case
+    against if there is one, the pick, and the name. When the plain numbers
+    lean the other way that is said in place of the one number."""
+    keep, seen = [parts[0]], set()
+    torn = any(s.startswith("Straight up") for _, _, s in parts)
+    for kind, data, say in parts[1:-1]:
+        if say.startswith("Straight up"):
+            role = "torn"
+        elif say.startswith(("The case against", "One thing against")):
+            role = "against"
+        elif kind == "pick":
+            role = "pick"
+        elif kind == "ten" or torn:
+            continue
+        else:
+            role = "number"
+        if role in seen:
+            continue
+        seen.add(role)
+        keep.append((kind, data, say))
+    return keep + [("end", None, END_SHORT)]
 
 
 END = ("Every pick, graded in public, win or lose, at prior line dot I O. "
        "PriorLine. Our prior. Their line.")
+END_SHORT = "Graded in public at prior line dot I O. PriorLine. Our prior. Their line."
 DAYS = {"11-25": "the night before Thanksgiving", "11-26": "on Thanksgiving",
         "11-27": "on Black Friday"}
 
 
 def elite_rate(api):
     """How often this season's elite picks have been right under today's rules,
-    and on how many. The same figure the site leads with."""
+    on how many, and what their prices needed. The same figures the site
+    leads with, and never one without the others."""
     for row in bp.get(api, "record/replay")["tiers"]:
         if row["tier"] == "elite":
-            return row["hit"], row["picks"]
-    return None, 0
+            return {k: row[k] for k in ("hit", "picks", "needed")}
+    return None
+
+
+def elite_say(rate):
+    return (f"have been right {100 * rate['hit']:.1f} percent of the time this season, on "
+            f"{rate['picks']} picks, and their prices needed {100 * rate['needed']:.1f}")
 
 
 def called_script(p, others, rate, season):
@@ -994,13 +1059,13 @@ def called_script(p, others, rate, season):
     did = "stay under" if side == "under" else "go over"
     parts = [("called", None, f"Didn't think {name} would {did} {line} {unit} {when}? "
               f"PriorLine did! He finished with {bp.num(p['actual'])}.")]
-    hit, n = rate
-    if p["tier"] == "elite" and hit:
-        b = {"kicker": "OUR ELITE PICKS", "value": 100 * hit, "places": 0, "suffix": "%",
-             "label": "RIGHT THIS SEASON", "sub": f"{n} GRADED IN PUBLIC",
-             "say": ""}
-        parts.append(("count", b, "This was one of our elite picks, and those have been "
-                      f"right {100 * hit:.0f} percent of the time this season."))
+    if p["tier"] == "elite" and rate:
+        b = {"kicker": "OUR ELITE PICKS", "value": 100 * rate["hit"], "places": 1, "suffix": "%",
+             "label": f"RIGHT ON {rate['picks']} THIS SEASON",
+             "sub": f"THEIR PRICES NEEDED {100 * rate['needed']:.1f}%", "say": ""}
+        parts.append(("count", b, "This was one of our elite picks, and those "
+                      + elite_say(rate) + "."))
+    p["_elite"] = rate
     story, contra = sift(deep.beats(p, season), side)
     story = story[:1] + rules(p) + [b for b in story[1:] if leans(b, side) > 0 or not rules(p)]
     ours = (p["prior"] < p["line"]) == (side == "under")
@@ -1036,9 +1101,58 @@ def called_script(p, others, rate, season):
     return parts
 
 
-def render(path, p, r, theme, occasion, handle, voice, season, own, parts=None):
+def what_happened(p, f, day):
+    """What the game did that the number did not see, from the game itself."""
+    say = (f"Here's what happened. He'd been getting {f['before']:.1f} {f['kind']} "
+           f"a game. {day}, he got {f['got']}")
+    if f["kind"] == "targets":
+        say += f", and caught {'all' if f['made'] == f['got'] else f['made']} of them"
+    return say + (f". The {f['team']} threw it {f['throws']} times and ran it just "
+                  f"{f['runs']}." if f["throws"] > f["runs"] * 1.8 else
+                  f". The {f['team']} threw it {f['throws']} times and ran it {f['runs']}.")
+
+
+def missed_script(p, rate, season):
+    """After the game, for a pick that lost: the result first, what we saw, the
+    number that said otherwise, what the game did, and the tier's real record.
+    A site that grades itself in public has to be able to make this one."""
+    name, unit = p["player_name"], SAY_UNIT[p["market_code"]]
+    line, side = bp.num(p["line"]), p["side"]
+    t = dt.datetime.fromisoformat(p["kickoff"])
+    when = DAYS.get(p["kickoff"][5:10], "on " + t.strftime("%A"))
+    parts = [("called", None, f"We had {name} {side} {line} {unit} {when}. He finished with "
+              f"{bp.num(p['actual'])}. We got that one wrong, and here's all of it.")]
+    story, contra = sift(deep.beats(p, season), side)
+
+    def plain(say):
+        for cut in ("And ", "On the other side, "):
+            if say.startswith(cut):
+                say = say[len(cut)].upper() + say[len(cut) + 1:]
+        return say
+    if story:
+        parts.append((story[0]["kind"], story[0], "Here's what we saw going in. "
+                      + plain(story[0]["say"])))
+    for b in contra[:1]:
+        parts.append((b["kind"], b, "It wasn't all one way. " + plain(b["say"])))
+    f = deep.aftermath(p, season)
+    if f.get("kind"):
+        parts.append(("why", f, what_happened(p, f, t.strftime("%A"))
+                      + " That goes in the record as a loss."))
+    if p["tier"] == "elite" and rate:
+        b = {"kicker": "OUR ELITE PICKS", "value": 100 * rate["hit"], "places": 1, "suffix": "%",
+             "label": f"RIGHT ON {rate['picks']} THIS SEASON",
+             "sub": f"THEIR PRICES NEEDED {100 * rate['needed']:.1f}%", "say": ""}
+        parts.append(("count", b, "This was one of our elite picks, and those "
+                      + elite_say(rate) + "."))
+    p["_elite"] = rate
+    parts.append(("end", None, "We show the losses too. " + END))
+    return parts
+
+
+def render(path, p, r, theme, occasion, handle, voice, season, own, parts=None, arms=None):
     called = parts is not None
-    parts = parts or script(p, occasion, handle, season)
+    arms = arms or {}
+    parts = parts or script(p, occasion, handle, season, arms)
     day = dt.datetime.fromisoformat(p["kickoff"]).strftime("%A")
     with tempfile.TemporaryDirectory() as tmp:
         voice_track, cuts, clock, timed, fx = [], [], 0.0, [], []
@@ -1084,7 +1198,8 @@ def render(path, p, r, theme, occasion, handle, voice, season, own, parts=None):
         shot = art.headshot(p.get("headshot"))
         big, small = cutout(shot, 640, accent), cutout(shot, 330, accent)
         sprite, bits = stamp(p, accent), confetti(accent)
-        won = word_sprite("WON", accent) if called else None
+        won = (word_sprite("WON", accent) if p.get("hit")
+               else word_sprite("(LOST)", RED)) if called else None
         E = Image.new("RGB", (W, H), bb.rgb(bb.CLOTH))
         E2 = ImageEnhance.Brightness(E).enhance(1.5)
         gold = bb.rgb(bb.GOLD)
@@ -1155,6 +1270,8 @@ def render(path, p, r, theme, occasion, handle, voice, season, own, parts=None):
                     draw_pick(frame, d, u, p, accent, white, dim, sprite, bits, mark)
                 elif kind == "called":
                     draw_result(frame, d, u, p, accent, white, dim, won, mark, day)
+                elif kind == "why":
+                    draw_why(d, u, p, data, accent, white, dim, day)
                 elif kind == "rows":
                     draw_rows(d, u, data, mark, accent, white, dim)
                 elif kind == "end":
@@ -1191,8 +1308,9 @@ def render(path, p, r, theme, occasion, handle, voice, season, own, parts=None):
         "\n\n".join(s for _, _, s in parts) + "\n", encoding="utf-8")
     told = " ".join(s for _, _, s in parts)
     intel.register(path, {
-        "format": "called" if called else "pick",
-        "objective": "show a pick that came in" if called else "explain a pick before the game",
+        "format": ("called" if p.get("hit") else "miss") if called else "pick",
+        "objective": ("show a pick that came in" if p.get("hit") else "show a pick that lost, "
+                      "and why") if called else "explain a pick before the game",
         "player": p["player_name"], "team": p.get("team"), "game": p.get("game"),
         "market": p["market_code"], "side": p["side"], "tier": p.get("tier"),
         "script": told, "parts": [s for _, _, s in parts], "seconds": total,
@@ -1201,8 +1319,10 @@ def render(path, p, r, theme, occasion, handle, voice, season, own, parts=None):
                      if isinstance(b, dict) and (b.get("kicker") or b.get("heading"))],
         "against": told.count("case against") + told.count("thing against")
         + told.count("all one way") + told.count("Straight up"),
-        "voice": voice, "music": own is not None,
-        "result": ("won" if p.get("hit") else None) if called else None})
+        "voice": voice, "music": own is not None, "arms": arms,
+        "facts": {"line": p.get("line"), "prior": p.get("prior"), "chance": p.get("chance"),
+                  "actual": p.get("actual"), "lead": p.get("_lead"), "elite": p.get("_elite")},
+        "result": ("won" if p.get("hit") else "lost") if called else None})
     return total
 
 
@@ -1392,13 +1512,7 @@ def receipt_script(picks, score, where, day, handle, season):
                       f"{p['side']} {bp.num(p['line'])} {unit}. He finished with "
                       f"{bp.num(p['actual'])}."))
         if f.get("kind"):
-            say = (f"Here's what happened. He'd been getting {f['before']:.1f} {f['kind']} "
-                   f"a game. {day}, he got {f['got']}")
-            if f["kind"] == "targets":
-                say += f", and caught {'all' if f['made'] == f['got'] else f['made']} of them"
-            say += (f". The {f['team']} threw it {f['throws']} times and ran it just "
-                    f"{f['runs']}." if f["throws"] > f["runs"] * 1.8 else
-                    f". The {f['team']} threw it {f['throws']} times and ran it {f['runs']}.")
+            say = what_happened(p, f, day)
             say += " We didn't see that coming, and it goes in the record as a loss."
             parts.append(("why", p, f, say))
     parts.append(("end", None, None, "We show the losses too. " + END))
@@ -1540,7 +1654,7 @@ def render_receipt(path, picks, score, label, where, day, r, handle, voice, seas
         "game": where, "script": " ".join(p[3] for p in parts),
         "parts": [p[3] for p in parts], "seconds": total,
         "scenes": [p[0] for p in parts], "voice": voice, "music": own is not None,
-        "result": f"{score[0]} of {score[1]}"})
+        "arms": strategy.plan("receipt")["arms"], "result": f"{score[0]} of {score[1]}"})
     return total
 
 
@@ -1610,9 +1724,10 @@ def past_pick(api, rec, name, market, since):
     }
 
 
-def called_videos(a, own):
+def called_videos(a, own, missed=False):
     """--called "Saquon Barkley:rush_yds,Bo Nix:pass_td": a video for each pick
-    that came in, with the other elite picks from its game shown beside it."""
+    that came in, with the other elite picks from its game shown beside it.
+    --missed takes the same list and makes the video for a pick that lost."""
     import pandas as pd
     f = MODEL / "record.pkl"
     if not f.exists():
@@ -1624,9 +1739,21 @@ def called_videos(a, own):
     out = Path(a.folder)
     out.mkdir(parents=True, exist_ok=True)
     r = bp.record(a.api)
-    for want in a.called.split(","):
+    for want in (a.missed if missed else a.called).split(","):
         name, _, market = want.strip().partition(":")
         p = past_pick(a.api, rec, name.strip(), market.strip(), since)
+        season = p["last_season"] or since.year
+        slug = re.sub(r"[^a-z0-9]+", "-", p["player_name"].lower()).strip("-")
+        if missed:
+            if p["hit"]:
+                print(f"  {p['player_name']} came in; --missed is for picks that lost")
+                continue
+            path = out / f"video-missed-{slug}.mp4"
+            secs = render(path, p, r, None, "", a.instagram, None if a.no_voice else a.voice,
+                          season, own, parts=missed_script(p, rate, season),
+                          arms=strategy.plan("miss")["arms"])
+            print(f"  {path.name}: {secs:.0f} seconds")
+            continue
         if not p["hit"]:
             print(f"  {p['player_name']} did not come in; this video is for picks that did")
             continue
@@ -1642,7 +1769,8 @@ def called_videos(a, own):
         slug = re.sub(r"[^a-z0-9]+", "-", p["player_name"].lower()).strip("-")
         path = out / f"video-called-{slug}.mp4"
         secs = render(path, p, r, None, "", a.instagram, None if a.no_voice else a.voice,
-                      season, own, parts=called_script(p, others, rate, season))
+                      season, own, parts=called_script(p, others, rate, season),
+                      arms=strategy.plan("called")["arms"])
         print(f"  {path.name}: {secs:.0f} seconds")
     post_outbox.send(out)
 
@@ -1650,14 +1778,13 @@ def called_videos(a, own):
 def best_video(a, folder, own, data):
     """Every pick of the folder in one reel: the call, and one reason each."""
     picks = data["picks"]
-    hit, n = elite_rate(a.api)
+    rate = elite_rate(a.api)
     t0 = dt.datetime.fromisoformat(picks[0]["kickoff"])
     day = a.occasion or t0.strftime("%A")
     every = all(p["tier"] == "elite" for p in picks)
     intro = f"{day}'s card. {bp.COUNT[len(picks)]} {'elite ' if every else ''}picks"
-    if every and hit:
-        intro += (f", and our elite picks have been right {100 * hit:.0f} percent of the "
-                  f"time this season")
+    if every and rate:
+        intro += ". Our elite picks " + elite_say(rate)
     parts = [("intro", None, intro + ". Here they are.")]
     for i, p in enumerate(picks):
         say = (f"{p['player_name']}. {p['side'].capitalize()} {bp.num(p['line'])} "
@@ -1784,7 +1911,9 @@ def best_video(a, folder, own, data):
         "format": "best", "objective": "send people to the board",
         "script": " ".join(s for _, _, s in parts), "parts": [s for _, _, s in parts],
         "seconds": total,
-        "scenes": [k for k, _, _ in parts], "voice": voice, "music": own is not None})
+        "scenes": [k for k, _, _ in parts], "voice": voice, "music": own is not None,
+        "arms": strategy.plan("best")["arms"],
+        "facts": {"elite": rate if every else None}})
     print(f"  {path.name}: {total:.0f} seconds, {len(picks)} picks")
     post_outbox.send(folder)
 
@@ -1830,11 +1959,15 @@ def main():
     ap.add_argument("--called", help="after the games: a video for each of these picks "
                     "that came in, as 'Name:market' separated by commas. The folder "
                     "is where they are written")
+    ap.add_argument("--missed", help="after the games: a video for each of these picks "
+                    "that lost, in the same form as --called")
     ap.add_argument("--since", default="2026-11-25",
                     help="--called only: the first day to look for the pick")
     ap.add_argument("--best", action="store_true",
                     help="one reel of every pick in the folder, a reason each")
     ap.add_argument("--no-voice", action="store_true")
+    ap.add_argument("--arms", help="set a version by hand instead of taking the one the "
+                    "experiments give, e.g. \"hook=number first,length=short\"")
     ap.add_argument("--no-photos", action="store_true")
     a = ap.parse_args()
     if a.no_photos:
@@ -1842,12 +1975,15 @@ def main():
     ENGINE[0] = a.engine
     a.voice = a.voice or VOICE[a.engine]
     folder = Path(a.folder)
-    if a.called:
+    if a.called or a.missed:
         own = decode(a.music) if a.music else None
         if own is not None:
             bpm, first = snd.tempo(own)
             snd.BEAT, snd.OFFSET = 60.0 / bpm, first
-        called_videos(a, own)
+        if a.called:
+            called_videos(a, own)
+        if a.missed:
+            called_videos(a, own, missed=True)
         return
     data = json.loads((folder / "posted.json").read_text(encoding="utf-8"))
     if a.voices:
@@ -1880,8 +2016,12 @@ def main():
                                   else f"on {t.strftime('%A')}")
         slug = re.sub(r"[^a-z0-9]+", "-", p["player_name"].lower()).strip("-")
         path = folder / f"video-{i:02d}-{slug}.mp4"
+        forced = dict(x.strip().split("=", 1) for x in (a.arms or "").split(",") if "=" in x)
+        todo = strategy.plan("pick", forced)
+        strategy.show_plan(todo)
         secs = render(path, p, r, a.theme, occasion, a.instagram,
-                      None if a.no_voice else a.voice, p.get("last_season") or t.year, own)
+                      None if a.no_voice else a.voice, p.get("last_season") or t.year, own,
+                      arms=todo["arms"])
         print(f"  {path.name}: {secs:.0f} seconds")
         done += 1
     print(f"{done} video(s) written to {folder}")

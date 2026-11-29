@@ -19,7 +19,9 @@ may ever reach the prediction models.
     python scripts/marketing_intel.py selftest
 
 Instagram: `pull` needs a professional account, a Meta developer app, and a
-long-lived token with instagram_basic and instagram_manage_insights. Save them
+long-lived token that can read insights (instagram_business_basic and
+instagram_business_manage_insights with Instagram Login, or instagram_basic and
+instagram_manage_insights through a Facebook Page). Save them
 on my machine only, in marketing/.cache/instagram.json:
 
     {"token": "...", "ig_user_id": "..."}
@@ -257,7 +259,10 @@ def read_csv(path):
 
 def graph(path, token, **q):
     q["access_token"] = token
-    req = urllib.request.Request(f"{GRAPH}/{path}?{urllib.parse.urlencode(q)}",
+    # A token made with Instagram Login starts IG and is read from Instagram's
+    # own host; one made through a Facebook Page starts EAA and uses Facebook's.
+    host = "https://graph.instagram.com/v21.0" if token.startswith("IG") else GRAPH
+    req = urllib.request.Request(f"{host}/{path}?{urllib.parse.urlencode(q)}",
                                  headers={"User-Agent": "priorline-marketing"})
     with urllib.request.urlopen(req, timeout=60) as r:
         return json.load(r)

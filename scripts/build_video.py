@@ -57,6 +57,7 @@ import build_brand as bb
 import build_posts as bp
 import post_art as art
 import post_depth as deep
+import marketing_intel as intel
 import post_outbox
 import post_sound as snd
 
@@ -849,16 +850,39 @@ def leans(b, side):
     return 1 if low == (side == "under") else -1
 
 
-def sift(story, side, against):
-    """The numbers worth saying. A middling ranking is dropped when there is
-    enough without it. One number against the pick may be kept and is said as
-    what it is; a receipt leaves it out."""
+def sift(story, side, against=True):
+    """The numbers worth saying, chosen by how much they say and never by
+    which way they point.
+
+    A ranking in the top or bottom third of the league is worth saying; one in
+    the middle is noise and is dropped when there is enough without it. What
+    leans against the pick is kept and said as the case against, in a receipt
+    as well as before the game: a video that only shows the numbers on its own
+    side is an advert, and the whole claim of this site is that it is not one.
+    Returns (for and neutral, against).
+    """
     said = [b for b in story if leans(b, side) > 0 or b.get("kind") == "count"]
     if len(said) < 2:
         said += [b for b in story if b.get("kind") != "count" and leans(b, side) == 0][:1]
     said = [b for b in story if b in said]
-    contra = [b for b in story if leans(b, side) < 0]
-    return said, (contra[:1] if against else [])
+    return said, [b for b in story if leans(b, side) < 0]
+
+
+def split_decision(p, story, contra):
+    """When the plain numbers point the other way from the pick, say so first.
+
+    Nothing here explains the model: it states what the model's number is and
+    the chance it gives, which are facts, and leaves the disagreement standing.
+    """
+    lean_for = sum(1 for b in story if leans(b, p["side"]) > 0)
+    if len(contra) <= lean_for or not contra:
+        return None
+    say = (f"Straight up: the simple numbers lean {'over' if p['side'] == 'under' else 'under'} "
+           f"here, and we have the {p['side']}. Our model's number is {p['prior']:.1f} against "
+           f"a line of {bp.num(p['line'])}")
+    if p.get("chance"):
+        say += f", and it gives this a {100 * p['chance']:.0f} percent chance"
+    return say + ". Here's both sides."
 
 
 def rules(p):
@@ -888,8 +912,11 @@ def script(p, occasion, handle, season):
     line, side = bp.num(p["line"]), p["side"]
     parts = [("open", None, f"{name}, {occasion}! The book says {line} {unit}. "
               f"Over, or under? Let's break it down.")]
-    story, contra = sift(deep.beats(p, season), side, True)
+    story, contra = sift(deep.beats(p, season), side)
     story = story[:1] + rules(p) + story[1:]
+    torn = split_decision(p, story, contra)
+    if torn:
+        parts.append(("ten", None, torn))
     # What he has actually been doing against the number, when that is the case.
     four = p["form"][:4]
     recent = sum(four) / len(four) if len(four) == 4 else None
@@ -899,7 +926,7 @@ def script(p, occasion, handle, season):
     # left out when it says nothing, and otherwise stays where it was.
     vals = p["form"][:bp.WINDOW]
     hit = sum(1 for v in vals if bp.on_side(p, v))
-    strong = len(vals) >= 8 and hit / len(vals) >= 0.7
+    strong = len(vals) >= 8 and hit / len(vals) >= 0.7 and not torn
     if strong:
         parts.append(("ten", None, f"Start here. He's gone {side} {line} in {hit} of his "
                       f"last {len(vals)} games."))
@@ -974,7 +1001,7 @@ def called_script(p, others, rate, season):
              "say": ""}
         parts.append(("count", b, "This was one of our elite picks, and those have been "
                       f"right {100 * hit:.0f} percent of the time this season."))
-    story, _ = sift(deep.beats(p, season), side, False)
+    story, contra = sift(deep.beats(p, season), side)
     story = story[:1] + rules(p) + [b for b in story[1:] if leans(b, side) > 0 or not rules(p)]
     ours = (p["prior"] < p["line"]) == (side == "under")
     for i, b in enumerate(story):
@@ -989,6 +1016,12 @@ def called_script(p, others, rate, season):
                 else "And the big one. " if i == len(story) - 1 and leans(b, side) > 0
                 else "")
         parts.append((b["kind"], b, lead + say))
+    for b in contra:
+        say = b["say"]
+        for cut in ("And ", "On the other side, "):
+            if say.startswith(cut):
+                say = say[len(cut)].upper() + say[len(cut) + 1:]
+        parts.append((b["kind"], b, "It wasn't all one way. " + say))
     vals = p["form"][:bp.WINDOW]
     on = sum(1 for v in vals if bp.on_side(p, v))
     if len(vals) >= 6 and on / len(vals) >= 0.6:
@@ -1156,6 +1189,19 @@ def render(path, p, r, theme, occasion, handle, voice, season, own, parts=None):
                         "192k", "-shortest", str(path)], check=True)
     path.with_suffix(".txt").write_text(
         "\n\n".join(s for _, _, s in parts) + "\n", encoding="utf-8")
+    told = " ".join(s for _, _, s in parts)
+    intel.register(path, {
+        "format": "called" if called else "pick",
+        "objective": "show a pick that came in" if called else "explain a pick before the game",
+        "player": p["player_name"], "team": p.get("team"), "game": p.get("game"),
+        "market": p["market_code"], "side": p["side"], "tier": p.get("tier"),
+        "script": told, "seconds": total, "scenes": [k for k, _, _ in parts],
+        "evidence": [b.get("kicker") or b.get("heading") for _, b, _ in parts
+                     if isinstance(b, dict) and (b.get("kicker") or b.get("heading"))],
+        "against": told.count("case against") + told.count("thing against")
+        + told.count("all one way") + told.count("Straight up"),
+        "voice": voice, "music": own is not None,
+        "result": ("won" if p.get("hit") else None) if called else None})
     return total
 
 
@@ -1488,6 +1534,11 @@ def render_receipt(path, picks, score, label, where, day, r, handle, voice, seas
                         "192k", "-shortest", str(path)], check=True)
     path.with_suffix(".txt").write_text(
         "\n\n".join(p[3] for p in parts) + "\n", encoding="utf-8")
+    intel.register(path, {
+        "format": "receipt", "objective": "show a whole card, wins and losses",
+        "game": where, "script": " ".join(p[3] for p in parts), "seconds": total,
+        "scenes": [p[0] for p in parts], "voice": voice, "music": own is not None,
+        "result": f"{score[0]} of {score[1]}"})
     return total
 
 
@@ -1727,6 +1778,10 @@ def best_video(a, folder, own, data):
                         "192k", "-shortest", str(path)], check=True)
     path.with_suffix(".txt").write_text("\n\n".join(s for _, _, s in parts) + "\n",
                                         encoding="utf-8")
+    intel.register(path, {
+        "format": "best", "objective": "send people to the board",
+        "script": " ".join(s for _, _, s in parts), "seconds": total,
+        "scenes": [k for k, _, _ in parts], "voice": voice, "music": own is not None})
     print(f"  {path.name}: {total:.0f} seconds, {len(picks)} picks")
     post_outbox.send(folder)
 

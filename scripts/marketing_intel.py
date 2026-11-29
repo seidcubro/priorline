@@ -828,10 +828,14 @@ def health():
 
 
 def schedule():
-    """The hourly task on this machine. Printed, not run, so I can see it."""
+    """The hourly task on this machine. Printed, not run, so I can see it.
+    No inner quotes: PowerShell mangles them, and neither path has a space."""
     exe = Path(sys.executable).with_name("pythonw.exe")
     exe = exe if exe.exists() else Path(sys.executable)
-    cmd = f'\\"{exe}\\" \\"{Path(__file__).resolve()}\\" collect --quiet'
+    cmd = f"{exe} {Path(__file__).resolve()} collect --quiet"
+    if " " in cmd.replace(" collect --quiet", "").replace(f"{exe} ", "", 1) or " " in str(exe):
+        print("one of these paths has a space in it, so the task needs making by hand "
+              "in Task Scheduler:")
     print('schtasks /Create /F /SC HOURLY /TN "PriorLine marketing collect" /TR "' + cmd + '"')
 
 

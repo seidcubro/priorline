@@ -827,45 +827,186 @@ def weather_line(w, market):
     return line
 
 
+def leans(b, side):
+    """Whether a number argues for the side taken: 1 for, -1 against, 0 if it
+    says nothing either way.
+
+    A league ranking in the top or bottom third leans; one in the middle does
+    not. Before this, every video read out the same three numbers whichever way
+    they pointed, and a video explaining an under told the viewer the defence
+    allows the most yards a carry in the league.
+    """
+    if b.get("kind") == "split":
+        # How a team scores says which way a touchdown-pass prop leans.
+        air = b["left"][1]
+        return 0 if 45 <= air <= 62 else (1 if (air > 62) == (side == "over") else -1)
+    if b.get("kind") != "league" or not b.get("rank"):
+        return 0
+    n, r = len(b["bars"]), b["rank"]
+    if n / 3 < r <= 2 * n / 3:
+        return 0
+    low = r <= n / 3
+    return 1 if low == (side == "under") else -1
+
+
+def sift(story, side, against):
+    """The numbers worth saying. A middling ranking is dropped when there is
+    enough without it. One number against the pick may be kept and is said as
+    what it is; a receipt leaves it out."""
+    said = [b for b in story if leans(b, side) > 0 or b.get("kind") == "count"]
+    if len(said) < 2:
+        said += [b for b in story if b.get("kind") != "count" and leans(b, side) == 0][:1]
+    said = [b for b in story if b in said]
+    contra = [b for b in story if leans(b, side) < 0]
+    return said, (contra[:1] if against else [])
+
+
+def rules(p):
+    """The reason behind the pick when the reason is one of our own measured
+    rules, said as plainly as the numbers under it."""
+    out = []
+    if p.get("position") == "QB" and p["market_code"] in ("rush_yds", "rush_att")             and p["side"] == "under":
+        share = 75 if p["market_code"] == "rush_yds" else 91
+        out.append({"kind": "count", "kicker": "HIS USUAL GAME", "value": share, "places": 0,
+                    "suffix": "%", "label": "OF HIS OWN AVERAGE",
+                    "sub": "WHERE A QUARTERBACK'S MIDDLE GAME LANDS",
+                    "say": "A quarterback's rushing average is dragged up by the odd long "
+                           f"scramble. His usual game lands at about {share} percent of it, "
+                           "and the line sits near the average."})
+    if p["market_code"] == "pass_td" and (p.get("chance") or 0) >= 0.60:
+        out.append({"kind": "count", "kicker": "WHEN WE'RE THIS SURE", "value": 65, "places": 0,
+                    "suffix": "%", "label": "OF THESE HAVE COME IN",
+                    "sub": "231 TOUCHDOWN PICKS, TWO SEASONS",
+                    "say": f"We gave this one a {100 * p['chance']:.0f} percent chance. Touchdown "
+                           "picks we rate at 60 or better have come in 65 percent of the time."})
+    return out
+
+
 def script(p, occasion, handle, season):
     """The parts in order: what is drawn, and what is said over it."""
     name, unit = p["player_name"], SAY_UNIT[p["market_code"]]
     line, side = bp.num(p["line"]), p["side"]
     parts = [("open", None, f"{name}, {occasion}! The book says {line} {unit}. "
               f"Over, or under? Let's break it down.")]
-    story = deep.beats(p, season)
+    story, contra = sift(deep.beats(p, season), side, True)
+    story = story[:1] + rules(p) + story[1:]
+    # What he has actually been doing against the number, when that is the case.
+    four = p["form"][:4]
+    recent = sum(four) / len(four) if len(four) == 4 else None
+    gap = recent is not None and p["line"] > 0 and abs(recent - p["line"]) / p["line"] >= 0.08         and bp.on_side(p, recent) and p["market_code"] != "pass_td"
+    # His last ten is the best thing in the video when it is lopsided and the
+    # worst when it is five of ten. So it opens the case when it is strong, is
+    # left out when it says nothing, and otherwise stays where it was.
+    vals = p["form"][:bp.WINDOW]
+    hit = sum(1 for v in vals if bp.on_side(p, v))
+    strong = len(vals) >= 8 and hit / len(vals) >= 0.7
+    if strong:
+        parts.append(("ten", None, f"Start here. He's gone {side} {line} in {hit} of his "
+                      f"last {len(vals)} games."))
     for n, b in enumerate(story):
-        lead = "First up. " if n == 0 else ""
+        lead = ("Now, why. " if strong else "First up. ") if n == 0 else ""
         if b["kind"] == "split":
             lead = "Now check this out. "
-        if n == len(story) - 1 and n > 0:
+        if n == len(story) - 1 and n > 0 and leans(b, side) > 0:
             lead = "And here's the big one. "
         say = b["say"]
         if lead and say.startswith(("And ", "On the other side, ")):
             say = say.split(" ", 1)[1] if say.startswith("And ") else say[len("On the other side, "):]
             say = say[0].upper() + say[1:]
+        if n == 0 and gap:
+            say += (f" Over his last four he's averaged {recent:.1f}, and the line is "
+                    f"{line}.")
         parts.append((b["kind"], b, lead + say))
+    for b in contra:
+        say = b["say"]
+        for cut in ("And ", "On the other side, "):
+            if say.startswith(cut):
+                say = say[len(cut)].upper() + say[len(cut) + 1:]
+        parts.append((b["kind"], b, f"The case against. {say} We still like the {side}."))
     home = deep.NICK.get(p["game"].split(" at ")[-1])
     w = deep.weather(home, dt.datetime.fromisoformat(p["kickoff"]))
-    if w:
-        parts.append(("weather", w, weather_line(w, p["market_code"])))
-    vals = p["form"][:bp.WINDOW]
-    if vals:
-        hit = sum(1 for v in vals if bp.on_side(p, v))
+    # The weather is only said when there is weather.
+    air = p["market_code"].startswith(("pass_", "rec"))
+    if w and not w["roof"] and (w["wet"] >= 60 or (air and w["wind"] >= 15)):
+        say = weather_line(w, p["market_code"])
+        if air and side == "over":
+            say = say.replace("And the weather?", "One thing against it, the weather.")                   + f" We still like the {side}."
+        parts.append(("weather", w, say))
+    if vals and not strong and hit / len(vals) >= 0.6:
         parts.append(("ten", None, f"And get this. He's gone {side} {line} in {hit} "
                       f"of his last {len(vals)} games."))
     parts.append(("pick", None, f"So here's the play. Our number is {p['prior']:.1f}, "
                   f"the line is {line}. We're going {side} {line} {unit}!"))
-    said = " ".join(handle.replace("priorline", "prior line ").split())
-    said = re.sub(r"\bio$", "I O", said)
-    parts.append(("end", None, "We grade every single pick in public, win or lose. "
-                  f"Want more like this? Head to prior line dot I O, and follow "
-                  f"{said} on Instagram. PriorLine. Our prior. Their line."))
+    parts.append(("end", None, END))
     return parts
 
 
-def render(path, p, r, theme, occasion, handle, voice, season, own):
-    parts = script(p, occasion, handle, season)
+END = ("Every pick, graded in public, win or lose, at prior line dot I O. "
+       "PriorLine. Our prior. Their line.")
+DAYS = {"11-25": "the night before Thanksgiving", "11-26": "on Thanksgiving",
+        "11-27": "on Black Friday"}
+
+
+def elite_rate(api):
+    """How often this season's elite picks have been right under today's rules,
+    and on how many. The same figure the site leads with."""
+    for row in bp.get(api, "record/replay")["tiers"]:
+        if row["tier"] == "elite":
+            return row["hit"], row["picks"]
+    return None, 0
+
+
+def called_script(p, others, rate, season):
+    """After the game, for a pick that came in: the result first, then the
+    tier's real record, then what we saw beforehand, then the other elite
+    picks from the same game whichever way they went."""
+    name, unit = p["player_name"], SAY_UNIT[p["market_code"]]
+    line, side = bp.num(p["line"]), p["side"]
+    when = DAYS.get(p["kickoff"][5:10],
+                    "on " + dt.datetime.fromisoformat(p["kickoff"]).strftime("%A"))
+    did = "stay under" if side == "under" else "go over"
+    parts = [("called", None, f"Didn't think {name} would {did} {line} {unit} {when}? "
+              f"PriorLine did! He finished with {bp.num(p['actual'])}.")]
+    hit, n = rate
+    if p["tier"] == "elite" and hit:
+        b = {"kicker": "OUR ELITE PICKS", "value": 100 * hit, "places": 0, "suffix": "%",
+             "label": "RIGHT THIS SEASON", "sub": f"{n} GRADED IN PUBLIC",
+             "say": ""}
+        parts.append(("count", b, "This was one of our elite picks, and those have been "
+                      f"right {100 * hit:.0f} percent of the time this season."))
+    story, _ = sift(deep.beats(p, season), side, False)
+    story = story[:1] + rules(p) + [b for b in story[1:] if leans(b, side) > 0 or not rules(p)]
+    ours = (p["prior"] < p["line"]) == (side == "under")
+    for i, b in enumerate(story):
+        say = b["say"]
+        if say.startswith("And "):
+            say = say[4].upper() + say[5:]
+        if say.startswith("On the other side, "):
+            say = say[len("On the other side, ")].upper() + say[len("On the other side, ") + 1:]
+        lead = ((f"PriorLine said {side}"
+                 + (f": our number was {p['prior']:.1f}" if ours else "")
+                 + ". Here's why. ") if i == 0
+                else "And the big one. " if i == len(story) - 1 and leans(b, side) > 0
+                else "")
+        parts.append((b["kind"], b, lead + say))
+    vals = p["form"][:bp.WINDOW]
+    on = sum(1 for v in vals if bp.on_side(p, v))
+    if len(vals) >= 6 and on / len(vals) >= 0.6:
+        parts.append(("ten", None, f"And going in, he'd been {side} that number in {on} "
+                      f"of his last {len(vals)}."))
+    if others:
+        say = " ".join(f"{o['player_name']}, {o['side']} {bp.num(o['line'])}, finished "
+                       f"with {bp.num(o['actual'])}." for o in others)
+        parts.append(("rows", others, "Our other elite picks in that game, hits and "
+                      "misses. " + say))
+    parts.append(("end", None, END))
+    return parts
+
+
+def render(path, p, r, theme, occasion, handle, voice, season, own, parts=None):
+    called = parts is not None
+    parts = parts or script(p, occasion, handle, season)
+    day = dt.datetime.fromisoformat(p["kickoff"]).strftime("%A")
     with tempfile.TemporaryDirectory() as tmp:
         voice_track, cuts, clock, timed, fx = [], [], 0.0, [], []
         for i, (kind, data, say) in enumerate(parts):
@@ -883,6 +1024,18 @@ def render(path, p, r, theme, occasion, handle, voice, season, own):
             elif kind == "end":
                 hits = [m[0] for m in marks if m[2].lower().strip(".,!") == "our"]
                 mark = hits[-1] if hits else dur * 0.7
+            elif kind == "called":
+                hits = [m[0] for m in marks if m[2].lower().strip(".,!") in ("finished", "with")]
+                mark = (hits[-1] + 0.25) if hits else dur * 0.75
+                fx.append((snd.impact(), clock + mark + 0.5, 0.9))
+            elif kind == "rows":
+                mark = []
+                low = [(m[0], m[2].lower().strip(".,!?:")) for m in marks]
+                for o in data:
+                    last = o["player_name"].split()[-1].lower().strip(".")
+                    hits = [t0 for t0, w in low if w == last]
+                    mark.append(hits[0] if hits else 0.5 + 1.5 * len(mark))
+                    fx.append((snd.ding(), clock + mark[-1] + 0.3, 0.3))
             elif kind == "league":
                 fx.append((snd.ding(), clock + 1.35, 0.45))
             elif kind == "count":
@@ -898,6 +1051,7 @@ def render(path, p, r, theme, occasion, handle, voice, season, own):
         shot = art.headshot(p.get("headshot"))
         big, small = cutout(shot, 640, accent), cutout(shot, 330, accent)
         sprite, bits = stamp(p, accent), confetti(accent)
+        won = word_sprite("WON", accent) if called else None
         E = Image.new("RGB", (W, H), bb.rgb(bb.CLOTH))
         E2 = ImageEnhance.Brightness(E).enhance(1.5)
         gold = bb.rgb(bb.GOLD)
@@ -914,7 +1068,7 @@ def render(path, p, r, theme, occasion, handle, voice, season, own):
                 kind, data, start, dur, lines, mark = timed[i]
                 u = t - start
                 beat = snd.pulse(t)
-                move = at(t, cuts[0], 0.45)        # 0 in the opening, 1 after
+                move = 1.0 if called else at(t, cuts[0], 0.45)   # 0 in the opening, 1 after
                 if kind == "end":
                     k = at(u, 0, 0.3)
                     frame = Image.blend(E, E2, 0.25 * beat)
@@ -947,7 +1101,7 @@ def render(path, p, r, theme, occasion, handle, voice, season, own):
                                          int(top_y + (hgt - hh) / 2 + bob)), im)
                 d = ImageDraw.Draw(frame, "RGBA")
                 if kind != "open" and kind != "end":
-                    a = at(t, cuts[0] + 0.15, 0.3)
+                    a = at(t, 0.15 if called else cuts[0] + 0.15, 0.3)
                     text(d, W / 2, 672, p["player_name"], bb.SERIF, 50, white, a, room=W - 200)
                     text(d, W / 2, 708, f"{bp.num(p['line'])} "
                          f"{bp.UNIT[p['market_code']].upper()}", bb.CAPS, 21, accent, a,
@@ -966,6 +1120,10 @@ def render(path, p, r, theme, occasion, handle, voice, season, own):
                     draw_ten(d, u, p, accent, white, dim)
                 elif kind == "pick":
                     draw_pick(frame, d, u, p, accent, white, dim, sprite, bits, mark)
+                elif kind == "called":
+                    draw_result(frame, d, u, p, accent, white, dim, won, mark, day)
+                elif kind == "rows":
+                    draw_rows(d, u, data, mark, accent, white, dim)
                 elif kind == "end":
                     draw_end(d, u, r, handle, mark)
                 if i and kind != "end":
@@ -975,6 +1133,10 @@ def render(path, p, r, theme, occasion, handle, voice, season, own):
                     # voice spells the address out in a way nobody should read.
                     captions(d, u, lines, accent)
                 progress(d, t, cuts, gold if kind == "end" else accent)
+                if kind == "called" and 0 <= u - mark - 0.5 < 0.3:
+                    s = (u - mark - 0.5) / 0.3
+                    frame = ImageChops.offset(frame, int(16 * math.sin(s * 40) * (1 - s)),
+                                              int(10 * math.cos(s * 34) * (1 - s)))
                 if kind == "pick" and 0 <= u - mark < 0.3:
                     s = (u - mark) / 0.3
                     frame = ImageChops.offset(frame, int(18 * math.sin(s * 40) * (1 - s)),
@@ -1192,10 +1354,7 @@ def receipt_script(picks, score, where, day, handle, season):
                     f". The {f['team']} threw it {f['throws']} times and ran it {f['runs']}.")
             say += " We didn't see that coming, and it goes in the record as a loss."
             parts.append(("why", p, f, say))
-    said = re.sub(r"\bio$", "I O", " ".join(handle.replace("priorline", "prior line ").split()))
-    parts.append(("end", None, None, "We show the losses too. Every pick, graded in "
-                  f"public. See the whole record at prior line dot I O, and follow "
-                  f"{said} on Instagram. PriorLine. Our prior. Their line."))
+    parts.append(("end", None, None, "We show the losses too. " + END))
     return parts
 
 
@@ -1364,6 +1523,214 @@ def receipt_video(a, folder, own):
     post_outbox.send(out)
 
 
+def past_pick(api, rec, name, market, since):
+    """A graded pick rebuilt as it stood before kickoff: his last ten going in,
+    his team and the defence, and how it finished."""
+    rows = rec[(rec["player"].str.lower() == name.lower()) & (rec["game_date"] >= since)]
+    if market:
+        rows = rows[rows["market_code"] == market]
+    if rows.empty:
+        raise SystemExit(f"no graded pick on file for {name} {market} since {since.date()}")
+    x = rows.sort_values("game_date").iloc[-1]
+    who = bp.get(api, f"players/{int(x['player_id'])}")["player"]
+    games = [g for g in bp.get(api, f"players/{int(x['player_id'])}/games", limit=16)["games"]
+             if str(g["game_date"])[:10] < str(x["game_date"])[:10]]
+    stat = bp.STAT[x["market_code"]]
+    nick = lambda t: str(t).split()[-1]  # noqa: E731
+    sides = [deep.NICK.get(nick(x["away_team"])), deep.NICK.get(nick(x["home_team"]))]
+    mine = deep.SAME.get(who.get("team"), who.get("team"))
+    return {
+        "player_id": int(x["player_id"]), "player_name": x["player"],
+        "market_code": x["market_code"], "side": x["recommended_side"],
+        "line": float(x["line"]), "price": int(x["price_american"] or -110),
+        "prior": float(x["projection"]), "tier": x["edge_tier"], "star": 0,
+        "game": f"{nick(x['away_team'])} at {nick(x['home_team'])}",
+        "kickoff": f"{str(x['game_date'])[:10]}T13:00:00-05:00",
+        "form": [float(g.get(stat) or 0) for g in games][:bp.WINDOW],
+        "team": mine, "opponent": next((s for s in sides if s and s != mine), None),
+        "gsis": who.get("external_id"), "position": who.get("position"),
+        "headshot": who.get("headshot"),
+        "last_week": games[0].get("week") if games else None,
+        "last_season": games[0].get("season") if games else None,
+        "actual": float(x["actual"]), "hit": bool(x["hit"]),
+        "chance": float(x["win_prob"]) if x["win_prob"] is not None else None,
+    }
+
+
+def called_videos(a, own):
+    """--called "Saquon Barkley:rush_yds,Bo Nix:pass_td": a video for each pick
+    that came in, with the other elite picks from its game shown beside it."""
+    import pandas as pd
+    f = MODEL / "record.pkl"
+    if not f.exists():
+        raise SystemExit("run lab/training/pull_record.py first: it writes the graded record")
+    rec = pd.read_pickle(f)
+    rec["game_date"] = pd.to_datetime(rec["game_date"])
+    since = pd.Timestamp(a.since)
+    rate = elite_rate(a.api)
+    out = Path(a.folder)
+    out.mkdir(parents=True, exist_ok=True)
+    r = bp.record(a.api)
+    for want in a.called.split(","):
+        name, _, market = want.strip().partition(":")
+        p = past_pick(a.api, rec, name.strip(), market.strip(), since)
+        if not p["hit"]:
+            print(f"  {p['player_name']} did not come in; this video is for picks that did")
+            continue
+        same = rec[(rec["game_date"] == p["kickoff"][:10]) & (rec["edge_tier"] == "elite")
+                   & (rec["home_team"].str.endswith(p["game"].split(" at ")[-1]))
+                   & (rec["player"] != p["player_name"])]
+        same = same.sort_values("hit").drop_duplicates("player")
+        others = [{"player_name": o.player, "market_code": o.market_code,
+                   "side": o.recommended_side, "line": float(o.line),
+                   "actual": float(o.actual), "hit": bool(o.hit)}
+                  for o in same.head(3).itertuples()]
+        season = p["last_season"] or since.year
+        slug = re.sub(r"[^a-z0-9]+", "-", p["player_name"].lower()).strip("-")
+        path = out / f"video-called-{slug}.mp4"
+        secs = render(path, p, r, None, "", a.instagram, None if a.no_voice else a.voice,
+                      season, own, parts=called_script(p, others, rate, season))
+        print(f"  {path.name}: {secs:.0f} seconds")
+    post_outbox.send(out)
+
+
+def best_video(a, folder, own, data):
+    """Every pick of the folder in one reel: the call, and one reason each."""
+    picks = data["picks"]
+    hit, n = elite_rate(a.api)
+    t0 = dt.datetime.fromisoformat(picks[0]["kickoff"])
+    day = a.occasion or t0.strftime("%A")
+    every = all(p["tier"] == "elite" for p in picks)
+    intro = f"{day}'s card. {bp.COUNT[len(picks)]} {'elite ' if every else ''}picks"
+    if every and hit:
+        intro += (f", and our elite picks have been right {100 * hit:.0f} percent of the "
+                  f"time this season")
+    parts = [("intro", None, intro + ". Here they are.")]
+    for i, p in enumerate(picks):
+        say = (f"{p['player_name']}. {p['side'].capitalize()} {bp.num(p['line'])} "
+               f"{SAY_UNIT[p['market_code']]}.")
+        if p.get("says"):
+            say += " " + p["says"][0]
+        parts.append(("pick", p, say))
+    parts.append(("end", None, END))
+    lead = max(picks, key=lambda p: p.get("star") or 0)
+    r = bp.record(a.api)
+    voice = None if a.no_voice else a.voice
+    path = folder / "video-best.mp4"
+    with tempfile.TemporaryDirectory() as tmp:
+        voice_track, cuts, clock, timed, fx = [], [], 0.0, [], []
+        for i, (kind, data_, say) in enumerate(parts):
+            raw, marks = speak(say, tmp, i, voice) if voice else silent(say)
+            pad = 1.6 if kind == "end" else 0.6
+            dur = len(raw) / RATE + pad
+            voice_track.append(np.concatenate([raw, np.zeros(int(RATE * pad))]))
+            low = [(m[0], m[2].lower().strip(".,!?:")) for m in marks]
+            mark = None
+            if kind == "pick":
+                hits = [t for t, w in low if w in ("over", "under")]
+                mark = (hits[0] + 0.1) if hits else 1.0
+                fx.append((snd.impact(), clock + mark, 0.9))
+            elif kind == "end":
+                hits = [t for t, w in low if w == "our"]
+                mark = hits[-1] if hits else dur * 0.7
+            if i:
+                fx.append((snd.whoosh(), clock - 0.05, 0.55))
+            timed.append((kind, data_, clock, dur, chunks(marks), mark))
+            clock += dur
+            cuts.append(clock)
+        total = clock
+        looks = {}
+
+        def look(p):
+            if p["player_name"] not in looks:
+                (A, A2), (B, B2), accent, white, dim = grounds(p, a.theme)
+                shot = art.headshot(p.get("headshot"))
+                looks[p["player_name"]] = {
+                    "A": (A, A2), "B": (B, B2), "accent": accent, "white": white, "dim": dim,
+                    "band": stripes(accent), "big": cutout(shot, 600, accent),
+                    "small": cutout(shot, 330, accent), "stamp": stamp(p, accent),
+                    "bits": confetti(accent)}
+            return looks[p["player_name"]]
+
+        E = Image.new("RGB", (W, H), bb.rgb(bb.CLOTH))
+        E2 = ImageEnhance.Brightness(E).enhance(1.5)
+        gold = bb.rgb(bb.GOLD)
+        silent_mp4 = Path(tmp) / "v.mp4"
+        out = imageio_ffmpeg.write_frames(
+            str(silent_mp4), (W, H), fps=FPS, codec="libx264", quality=7,
+            pix_fmt_in="rgb24", pix_fmt_out="yuv420p", macro_block_size=8,
+            ffmpeg_log_level="error")
+        out.send(None)
+        try:
+            for n_ in range(int(total * FPS)):
+                t = n_ / FPS
+                i = next(j for j, c in enumerate(cuts) if t < c)
+                kind, p, start, dur, lines, mark = timed[i]
+                u = t - start
+                beat = snd.pulse(t)
+                L = look(p if kind == "pick" else lead)
+                accent, white, dim = L["accent"], L["white"], L["dim"]
+                if kind == "end":
+                    frame = Image.blend(E, E2, 0.25 * beat)
+                    if u < 0.3:
+                        frame = Image.blend(Image.blend(*L["B"], 0.5 * beat), frame, at(u, 0, 0.3))
+                else:
+                    pair = L["A"] if kind == "intro" else L["B"]
+                    frame = Image.blend(pair[0], pair[1], 0.55 * beat)
+                    off = int((t * 46) % 200)
+                    piece = L["band"].crop((0, off, W, off + H))
+                    frame.paste(piece, (0, 0), piece)
+                    src, hgt, top_y = ((L["big"], 600, 330) if kind == "intro"
+                                       else (L["small"], 330, 292))
+                    if src is not None:
+                        k = pop(u, 0.0, 0.45)
+                        s = max(0.05, k) * (1 + 0.022 * beat)
+                        hh = int(hgt * s)
+                        ww = int(src.width * hh / src.height)
+                        im = src.resize((ww, hh), Image.BILINEAR)
+                        frame.paste(im, (int(W / 2 - ww / 2),
+                                         int(top_y + (hgt - hh) / 2 + 7 * math.sin(t * 2.4))), im)
+                d = ImageDraw.Draw(frame, "RGBA")
+                if kind == "intro":
+                    text(d, W / 2, 1010, f"{day.upper()}. EVERY PICK GRADED IN PUBLIC",
+                         bb.CAPS, 26, white, at(u, 0.2, 0.3), track=0.18, room=W - 140)
+                    k = pop(u, 0.3, 0.5)
+                    text(d, W / 2, 1230, f"{len(picks)} PICKS", bb.SERIF_BLACK, 220 * k, accent,
+                         room=W - 160)
+                    text(d, W / 2, 1296, "ELITE TIER" if every else "THE BEST OF THE BOARD",
+                         bb.CAPS, 32, white, at(u, 0.7, 0.3), track=0.26)
+                elif kind == "pick":
+                    text(d, W / 2, 672, p["player_name"], bb.SERIF, 50, white, at(u, 0.1, 0.3),
+                         room=W - 200)
+                    text(d, W / 2, 708, p["game"].upper(), bb.CAPS, 21, accent,
+                         at(u, 0.1, 0.3), track=0.24)
+                    draw_pick(frame, d, u, p, accent, white, dim, L["stamp"], L["bits"], mark)
+                else:
+                    draw_end(d, u, r, a.instagram, mark)
+                if i and kind != "end":
+                    swipe(d, u, accent, white)
+                if kind != "end":
+                    captions(d, u, lines, accent)
+                progress(d, t, cuts, gold if kind == "end" else accent)
+                out.send(frame.tobytes())
+        finally:
+            out.close()
+        sound = snd.mix(np.concatenate(voice_track), total, fx, own)
+        wav = Path(tmp) / "a.wav"
+        with wave.open(str(wav), "wb") as fh:
+            fh.setnchannels(1)
+            fh.setsampwidth(2)
+            fh.setframerate(RATE)
+            fh.writeframes((np.clip(sound, -1, 1) * 32000).astype(np.int16).tobytes())
+        subprocess.run([FFMPEG, "-y", "-loglevel", "error", "-i", str(silent_mp4),
+                        "-i", str(wav), "-c:v", "copy", "-c:a", "aac", "-b:a",
+                        "192k", "-shortest", str(path)], check=True)
+    path.with_suffix(".txt").write_text("\n\n".join(s for _, _, s in parts) + "\n",
+                                        encoding="utf-8")
+    print(f"  {path.name}: {total:.0f} seconds, {len(picks)} picks")
+    post_outbox.send(folder)
+
+
 def samples(folder, line):
     """The same sentence in each voice, to choose one by ear."""
     out = Path(folder) / "voices"
@@ -1402,6 +1769,13 @@ def main():
     ap.add_argument("--receipt", action="store_true",
                     help="after the games: film how the folder's picks came in, "
                     "the wins and the losses, with why")
+    ap.add_argument("--called", help="after the games: a video for each of these picks "
+                    "that came in, as 'Name:market' separated by commas. The folder "
+                    "is where they are written")
+    ap.add_argument("--since", default="2026-11-25",
+                    help="--called only: the first day to look for the pick")
+    ap.add_argument("--best", action="store_true",
+                    help="one reel of every pick in the folder, a reason each")
     ap.add_argument("--no-voice", action="store_true")
     ap.add_argument("--no-photos", action="store_true")
     a = ap.parse_args()
@@ -1410,6 +1784,13 @@ def main():
     ENGINE[0] = a.engine
     a.voice = a.voice or VOICE[a.engine]
     folder = Path(a.folder)
+    if a.called:
+        own = decode(a.music) if a.music else None
+        if own is not None:
+            bpm, first = snd.tempo(own)
+            snd.BEAT, snd.OFFSET = 60.0 / bpm, first
+        called_videos(a, own)
+        return
     data = json.loads((folder / "posted.json").read_text(encoding="utf-8"))
     if a.voices:
         p = data["picks"][0]
@@ -1426,6 +1807,9 @@ def main():
               f"moves on that")
     if a.receipt:
         receipt_video(a, folder, own)
+        return
+    if a.best:
+        best_video(a, folder, own, data)
         return
     r = bp.record(a.api)
     done = 0

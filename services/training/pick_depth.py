@@ -104,6 +104,19 @@ def load(season):
     return _DATA[season]
 
 
+def before(D, p, season):
+    """The season as it stood when the pick was made.
+
+    A pick stores the last week its player had on file. Without this, numbers
+    drawn after the game include the game: a receipt explaining why we said
+    under would quote an average the under itself had pulled down.
+    """
+    week = p.get("last_week")
+    if not week or p.get("last_season") not in (None, season):
+        return D
+    return {k: v[v["week"] <= week] for k, v in D.items()}
+
+
 def ordinal(n):
     if 10 <= n % 100 <= 20:
         return f"{n}th"
@@ -270,7 +283,7 @@ def depth(p, season):
     and says so on the console.
     """
     try:
-        D = load(season)
+        D = before(load(season), p, season)
         team = SAME.get(p.get("team"), p.get("team"))
         opp = SAME.get(p.get("opponent"), p.get("opponent"))
         gsis, pos, m = p.get("gsis"), p.get("position"), p["market_code"]
@@ -308,7 +321,7 @@ def league(per_team, team, heading, say):
 def beats(p, season):
     """The player, his team, and the defence across from him, in that order."""
     try:
-        D = load(season)
+        D = before(load(season), p, season)
         team = SAME.get(p.get("team"), p.get("team"))
         opp = SAME.get(p.get("opponent"), p.get("opponent"))
         gsis, pos, m = p.get("gsis"), p.get("position"), p["market_code"]

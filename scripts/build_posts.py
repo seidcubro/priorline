@@ -158,6 +158,7 @@ def as_pick(e, games, who=None):
     return {
         "player_id": e["player_id"], "player_name": e["player_name"],
         "market_code": e["market_code"], "side": e["recommended_side"],
+        "chance": e.get("win_prob"),
         "line": float(e["line"]), "price": int(e["price_american"]),
         "prior": float(e["projection_median"]), "book": e.get("bookmaker_title"),
         "tier": e["edge_tier"], "star": fame(e),

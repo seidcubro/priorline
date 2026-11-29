@@ -131,12 +131,17 @@ def seed(con):
             con.execute("UPDATE experiments SET arms = ?, hypothesis = ?, metric = ?, "
                         "formats = ?, measure = ?, status = ? WHERE id = ?",
                         (*vals, e["metric"], e.get("status", "open"), row["id"]))
+    set_ = {r["variable"] for r in con.execute("SELECT variable FROM defaults")}
     for variable, arm in DEFAULTS.items():
-        con.execute("INSERT OR IGNORE INTO defaults (variable, arm, since) VALUES (?, ?, ?)",
-                    (variable, arm, intel.stamp()))
-    con.execute("UPDATE findings SET category = 'validated', area = 'method' "
-                "WHERE category IS NULL AND kind = 'rule'")
-    con.execute("UPDATE findings SET category = 'hypothesis' WHERE category IS NULL")
+        if variable not in set_:
+            con.execute("INSERT OR IGNORE INTO defaults (variable, arm, since) VALUES (?, ?, ?)",
+                        (variable, arm, intel.stamp()))
+    # Looked for before it is written: opening the record must not take the
+    # write lock when there is nothing to do (see marketing_intel.db).
+    if con.execute("SELECT 1 FROM findings WHERE category IS NULL LIMIT 1").fetchone():
+        con.execute("UPDATE findings SET category = 'validated', area = 'method' "
+                    "WHERE category IS NULL AND kind = 'rule'")
+        con.execute("UPDATE findings SET category = 'hypothesis' WHERE category IS NULL")
     con.commit()
 
 

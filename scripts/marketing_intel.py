@@ -142,14 +142,25 @@ def db():
     DB[0].parent.mkdir(parents=True, exist_ok=True)
     con = sqlite3.connect(DB[0], timeout=30)
     con.row_factory = sqlite3.Row
-    con.executescript(SCHEMA)
+    # Opening the record must never need the write lock when there is nothing
+    # to write: the hourly collector may be holding it, and `health` or the
+    # dashboard run beside it would wait and then fail. So everything below
+    # looks first and writes only what is missing. WAL lets a reader read
+    # while the collector writes.
+    con.execute("PRAGMA journal_mode=WAL")
+    tables = {r["name"] for r in con.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    if not {"assets", "snapshots", "experiments", "findings", "media", "captions",
+            "findings_history", "health", "account", "defaults", "decisions"} <= tables:
+        con.executescript(SCHEMA)
     for table, cols in ADDED.items():
         have = {r["name"] for r in con.execute(f"PRAGMA table_info({table})")}
         for col, kind in cols.items():
             if col not in have:
                 con.execute(f"ALTER TABLE {table} ADD COLUMN {col} {kind}")
-    con.execute("UPDATE snapshots SET media_id = (SELECT reel_id FROM assets WHERE id = asset_id) "
-                "WHERE media_id IS NULL AND asset_id IS NOT NULL")
+    if con.execute("SELECT 1 FROM snapshots s JOIN assets a ON a.id = s.asset_id WHERE "
+                   "s.media_id IS NULL AND a.reel_id IS NOT NULL LIMIT 1").fetchone():
+        con.execute("UPDATE snapshots SET media_id = (SELECT reel_id FROM assets WHERE id = "
+                    "asset_id) WHERE media_id IS NULL AND asset_id IS NOT NULL")
     con.commit()
     import marketing_strategy as strategy
     strategy.seed(con)
@@ -572,6 +583,7 @@ def collect(quiet=False):
                    fields="followers_count,media_count,username")
         con.execute("INSERT INTO account (taken_at, followers, posts) VALUES (?, ?, ?)",
                     (stamp(), me.get("followers_count"), me.get("media_count")))
+        con.commit()
         posts = graph(f"{cfg['ig_user_id']}/media", cfg["token"], limit=50,
                       fields="id,caption,media_product_type,permalink,timestamp,"
                              "like_count,comments_count").get("data", [])
@@ -587,8 +599,11 @@ def collect(quiet=False):
         con.commit()
         say(f"Instagram would not answer: {r.message}")
         return alerts(con, say)
-    note(con, "token_dead", None)
+    if noted(con, "token_dead"):
+        note(con, "token_dead", None)
+        con.commit()
     token_state(con, cfg)
+    con.commit()
     read = held = 0
     for p in posts:
         posted = p["timestamp"][:19]
@@ -599,6 +614,8 @@ def collect(quiet=False):
                      p.get("caption"), stamp()))
         m = con.execute("SELECT * FROM media WHERE media_id = ?", (p["id"],)).fetchone()
         asset_id = match(con, m)
+        # Let go of the record before waiting on Instagram again.
+        con.commit()
         hours = (now() - dt.datetime.fromisoformat(posted)).total_seconds() / 3600
         if not due(con, p["id"], hours):
             continue
@@ -613,6 +630,7 @@ def collect(quiet=False):
             vals.update(likes=p.get("like_count"), comments=p.get("comments_count"))
             source = "instagram, likes and comments only"
         snapshot(con, p["id"], asset_id, posted, vals, source)
+        con.commit()
         read += 1
     note(con, "api", "ok")
     note(con, "last_read", stamp())
@@ -640,6 +658,7 @@ def token_state(con, cfg):
         note(con, "token_since", stamp())
         note(con, "token_expires", None)
     note(con, "token_kind", "Instagram Login" if tok.startswith("IG") else "Facebook Login")
+    con.commit()
     if tok.startswith("IG"):
         return
     try:

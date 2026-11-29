@@ -1320,6 +1320,7 @@ def render(path, p, r, theme, occasion, handle, voice, season, own, parts=None, 
         "against": told.count("case against") + told.count("thing against")
         + told.count("all one way") + told.count("Straight up"),
         "voice": voice, "music": own is not None, "arms": arms,
+        "variants": p.get("_plan") or {},
         "facts": {"line": p.get("line"), "prior": p.get("prior"), "chance": p.get("chance"),
                   "actual": p.get("actual"), "lead": p.get("_lead"), "elite": p.get("_elite")},
         "result": ("won" if p.get("hit") else "lost") if called else None})
@@ -1918,6 +1919,129 @@ def best_video(a, folder, own, data):
     post_outbox.send(folder)
 
 
+# ---------------------------------------------------------------- the card
+#
+# A video with no pick in it: one number from the week, one idea the record
+# depends on, or one page of the site. These are what stop the account being
+# nothing but props. They carry no player, no side and no line, so they use
+# the cover's own colours and not a team's.
+
+CARDS = {"stat": ("THE NUMBER", "be known for numbers, not only picks",
+                  "One number from this week."),
+         "lesson": ("HOW IT WORKS", "teach one idea the record depends on", None),
+         "product": ("ON THE SITE", "show what is on the site", None)}
+
+
+def card_video(a, folder, own):
+    label, objective, opener = CARDS[a.card]
+    lines_ = strategy.sentences(a.say)
+    title = (a.title or lines_[0]).strip().rstrip(".")
+    parts = [("title", title, opener or f"{title}.")]
+    parts += [("say", s, s) for s in lines_]
+    parts.append(("end", None, END_SHORT))
+    voice = None if a.no_voice else a.voice
+    r = bp.record(a.api)
+    folder.mkdir(parents=True, exist_ok=True)
+    slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:40]
+    path = folder / f"video-{a.card}-{slug}.mp4"
+    gold, cream = bb.rgb(bb.GOLD), bb.rgb(bb.CREAM)
+    dim = bb.mix(bb.CLOTH, bb.CREAM, 0.62)
+    with tempfile.TemporaryDirectory() as tmp:
+        voice_track, cuts, clock, timed, fx = [], [], 0.0, [], []
+        for i, (kind, data_, say) in enumerate(parts):
+            raw, marks = speak(say, tmp, i, voice) if voice else silent(say)
+            pad = 1.6 if kind == "end" else 0.5
+            dur = len(raw) / RATE + pad
+            voice_track.append(np.concatenate([raw, np.zeros(int(RATE * pad))]))
+            mark = None
+            if kind == "end":
+                hits = [m[0] for m in marks if m[2].lower().strip(".,!") == "our"]
+                mark = hits[-1] if hits else dur * 0.7
+            elif kind == "say":
+                fx.append((snd.impact(), clock + 0.25, 0.7))
+            if i:
+                fx.append((snd.whoosh(), clock - 0.05, 0.55))
+            timed.append((kind, data_, clock, dur, chunks(marks), mark))
+            clock += dur
+            cuts.append(clock)
+        total = clock
+        G = Image.new("RGB", (W, H), bb.rgb(bb.CLOTH))
+        G2 = ImageEnhance.Brightness(G).enhance(1.6)
+        band = stripes(gold)
+        silent_mp4 = Path(tmp) / "v.mp4"
+        out = imageio_ffmpeg.write_frames(
+            str(silent_mp4), (W, H), fps=FPS, codec="libx264", quality=7,
+            pix_fmt_in="rgb24", pix_fmt_out="yuv420p", macro_block_size=8,
+            ffmpeg_log_level="error")
+        out.send(None)
+        try:
+            for n_ in range(int(total * FPS)):
+                tt = n_ / FPS
+                i = next(j for j, c in enumerate(cuts) if tt < c)
+                kind, data_, start, dur, lines, mark = timed[i]
+                u = tt - start
+                frame = Image.blend(G, G2, 0.3 * snd.pulse(tt))
+                if kind != "end":
+                    off = int((tt * 46) % 200)
+                    piece = band.crop((0, off, W, off + H))
+                    frame.paste(piece, (0, 0), piece)
+                d = ImageDraw.Draw(frame, "RGBA")
+                if kind == "end":
+                    draw_end(d, u, r, a.instagram, mark)
+                else:
+                    m = bb.mark_mask(64)
+                    frame.paste(Image.new("RGB", m.size, gold), (int(W / 2 - 150), 300), m)
+                    d.text((W / 2 - 150 + 64, 300 + 46), "PriorLine", font=font(bb.SERIF, 42),
+                           fill=col(gold), anchor="ls")
+                    kicker(d, u if kind == "title" else 1.0, label, gold, dim)
+                    if kind == "title":
+                        k = pop(u, 0.2, 0.5)
+                        text(d, W / 2, 1010, data_.upper(), bb.SERIF_BLACK, 120 * max(k, 0.05),
+                             cream, room=W - 140)
+                    else:
+                        # The figure the sentence turns on, large, and the
+                        # sentence itself in the captions underneath.
+                        fig = (re.search(r"\d[\d,.]*\s?(?:%|percent)", data_)
+                               or re.search(r"(?:minus |plus )?\d[\d,.]*\d|\d", data_))
+                        k = pop(u, 0.15, 0.45)
+                        if fig:
+                            shown = (fig.group(0).replace(" percent", "%").replace("percent", "%")
+                                     .replace("minus ", "-").replace("plus ", "+"))
+                            text(d, W / 2, 1080, shown, bb.SERIF_BLACK, 300 * max(k, 0.05),
+                                 gold, room=W - 160)
+                        else:
+                            text(d, W / 2, 1010, title.upper(), bb.SERIF_BLACK, 96, cream,
+                                 at(u, 0.1, 0.3), room=W - 140)
+                    text(d, W / 2, 1640, bb.LEGAL, bb.SANS, 17, dim)
+                    if i:
+                        swipe(d, u, gold, cream)
+                    captions(d, u, lines, gold)
+                progress(d, tt, cuts, gold)
+                out.send(frame.tobytes())
+        finally:
+            out.close()
+        sound = snd.mix(np.concatenate(voice_track), total, fx, own)
+        wav = Path(tmp) / "a.wav"
+        with wave.open(str(wav), "wb") as fh:
+            fh.setnchannels(1)
+            fh.setsampwidth(2)
+            fh.setframerate(RATE)
+            fh.writeframes((np.clip(sound, -1, 1) * 32000).astype(np.int16).tobytes())
+        subprocess.run([FFMPEG, "-y", "-loglevel", "error", "-i", str(silent_mp4),
+                        "-i", str(wav), "-c:v", "copy", "-c:a", "aac", "-b:a",
+                        "192k", "-shortest", str(path)], check=True)
+    said = [s for _, _, s in parts]
+    path.with_suffix(".txt").write_text("\n\n".join(said) + "\n", encoding="utf-8")
+    todo = strategy.plan(a.card)
+    intel.register(path, {
+        "format": a.card, "objective": objective, "script": " ".join(said), "parts": said,
+        "seconds": total, "scenes": [k for k, _, _ in parts], "voice": voice,
+        "music": own is not None, "arms": todo["arms"],
+        "variants": {"why": todo["why"], "known": [k["id"] for k in todo["known"]]}})
+    print(f"  {path.name}: {total:.0f} seconds")
+    post_outbox.send(folder)
+
+
 def samples(folder, line):
     """The same sentence in each voice, to choose one by ear."""
     out = Path(folder) / "voices"
@@ -1969,6 +2093,10 @@ def main():
     ap.add_argument("--arms", help="set a version by hand instead of taking the one the "
                     "experiments give, e.g. \"hook=number first,length=short\"")
     ap.add_argument("--no-photos", action="store_true")
+    ap.add_argument("--card", choices=sorted(CARDS), help="a video with no pick in it: one "
+                    "number, one idea, or one page of the site")
+    ap.add_argument("--say", help="--card only: what it says, a sentence or three")
+    ap.add_argument("--title", help="--card only: its heading")
     a = ap.parse_args()
     if a.no_photos:
         art.PHOTOS[0] = False
@@ -1984,6 +2112,15 @@ def main():
             called_videos(a, own)
         if a.missed:
             called_videos(a, own, missed=True)
+        return
+    if a.card:
+        if not a.say:
+            raise SystemExit("--card needs --say: the sentence it is about")
+        own = decode(a.music) if a.music else None
+        if own is not None:
+            bpm, first = snd.tempo(own)
+            snd.BEAT, snd.OFFSET = 60.0 / bpm, first
+        card_video(a, folder, own)
         return
     data = json.loads((folder / "posted.json").read_text(encoding="utf-8"))
     if a.voices:
@@ -2019,6 +2156,7 @@ def main():
         forced = dict(x.strip().split("=", 1) for x in (a.arms or "").split(",") if "=" in x)
         todo = strategy.plan("pick", forced)
         strategy.show_plan(todo)
+        p["_plan"] = {"why": todo["why"], "known": [k["id"] for k in todo["known"]]}
         secs = render(path, p, r, a.theme, occasion, a.instagram,
                       None if a.no_voice else a.voice, p.get("last_season") or t.year, own,
                       arms=todo["arms"])

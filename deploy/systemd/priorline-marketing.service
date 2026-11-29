@@ -1,0 +1,33 @@
+# The marketing's own hour: read Instagram, and once a day look at who is being
+# talked about, grade yesterday's board, rank what could be made and copy the
+# record. See scripts/marketing_run.py for what is due when.
+#
+#   systemctl start priorline-marketing
+#   journalctl -u priorline-marketing -n 30
+#
+# Kept apart from priorline@.service on purpose. It does not touch the board or
+# the models, so it does not take the pipeline's lock and never waits behind
+# the weekly retrain. It has a lock of its own, so two of these cannot overlap.
+
+[Unit]
+Description=PriorLine marketing (hourly)
+After=docker.service network-online.target
+Requires=docker.service
+Wants=network-online.target
+# Exits non-zero only when Instagram has not answered for six hours running,
+# and only on the sixth, so this pages once and not every hour after.
+OnFailure=priorline-alert@marketing.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/priorline
+EnvironmentFile=/etc/priorline/env
+ExecStart=/bin/sh deploy/run_marketing.sh
+TimeoutStartSec=20min
+User=priorline
+Group=docker
+StandardOutput=append:/var/log/priorline/marketing.log
+StandardError=append:/var/log/priorline/marketing.log
+
+[Install]
+WantedBy=multi-user.target

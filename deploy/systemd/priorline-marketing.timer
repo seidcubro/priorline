@@ -1,0 +1,16 @@
+# Every hour at twenty past, clear of the board's own runs on the hour and at
+# five past. Persistent, so an hour missed while the box was down is made up
+# when it comes back: a post's numbers are then kept at the age they were
+# actually read, never at the age they should have been.
+
+[Unit]
+Description=PriorLine marketing, hourly
+
+[Timer]
+OnCalendar=*-*-* *:20:00
+Persistent=true
+RandomizedDelaySec=1min
+Unit=priorline-marketing.service
+
+[Install]
+WantedBy=timers.target

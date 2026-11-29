@@ -34,6 +34,7 @@ import datetime as dt
 import hashlib
 import html
 import json
+import os
 import random
 import re
 import statistics
@@ -46,7 +47,7 @@ import marketing_intel as intel
 ROOT = intel.ROOT
 CACHE = intel.CACHE
 REPORTS = intel.REPORTS
-KNOWLEDGE = ROOT / "marketing" / "knowledge.md"
+KNOWLEDGE = intel.HOME / "knowledge.md"
 API = "https://api.priorline.io/api/v1"
 MIN_ARM = 8          # posts an arm before anything is compared
 MIN_REACH = 300      # people reached an arm, in total, before anything is compared
@@ -86,7 +87,12 @@ EXPERIMENTS = [
                    "pick reels. Not assigned: the games decide which of these can be made."},
 ]
 DEFAULTS = {"hook": "player first", "reveal": "pick last", "length": "full",
-            "caption": "detail", "cta": "record"}
+            "caption": "short", "cta": "record"}
+# One at a time, in this order. A reel reaches about fifteen people, so five
+# things changing at once would take years to tell apart and would tangle with
+# each other long before that. The next one opens when the one before it is
+# decided. Format is watched alongside and never assigned.
+ORDER = ["hook", "length", "reveal", "caption", "cta"]
 CTA = {"record": "Every pick is graded in public, win or lose. The whole record is at "
                  "priorline.io (link in bio).",
        "board": "The full board, with the numbers under every pick, is at priorline.io "
@@ -138,6 +144,27 @@ def seed(con):
                         (variable, arm, intel.stamp()))
     # Looked for before it is written: opening the record must not take the
     # write lock when there is nothing to do (see marketing_intel.db).
+    if not intel.noted(con, "experiments_one_at_a_time"):
+        # Until 29 November 2026 all five were open at once.
+        for v in ORDER:
+            con.execute("UPDATE experiments SET status = ? WHERE variable = ? AND "
+                        "status IN ('open', 'queued')", ("open" if v == ORDER[0] else "queued", v))
+        con.execute("UPDATE defaults SET arm = 'short', since = ? WHERE variable = 'caption' "
+                    "AND arm = 'detail'", (intel.stamp(),))
+        con.execute("INSERT INTO decisions (at, variable, old, new, reason, evidence) VALUES "
+                    "(?, 'caption', 'detail', 'short', ?, ?)",
+                    (intel.stamp(), "By instruction, not by experiment: a caption is not the "
+                     "script written out, and the caption experiment is queued behind three "
+                     "others.", "One outside analysis found reels with captions over 500 "
+                     "characters reached fewer people (low confidence)."))
+        # Videos not yet posted go back to today's way for the queued things.
+        for a in con.execute("SELECT id, arms FROM assets WHERE reel_id IS NULL").fetchall():
+            arms = json.loads(a["arms"] or "{}")
+            if arms:
+                arms.update({v: (DEFAULTS[v] if v != "caption" else "short")
+                             for v in ("caption", "cta") if v in arms})
+                con.execute("UPDATE assets SET arms = ? WHERE id = ?", (json.dumps(arms), a["id"]))
+        intel.note(con, "experiments_one_at_a_time", intel.stamp())
     if con.execute("SELECT 1 FROM findings WHERE category IS NULL LIMIT 1").fetchone():
         con.execute("UPDATE findings SET category = 'validated', area = 'method' "
                     "WHERE category IS NULL AND kind = 'rule'")
@@ -188,12 +215,18 @@ def assign(con, fmt, only=None, asset=None):
 def plan(fmt, force=None):
     """Everything the builder should know before it makes a video: the arms,
     why each was chosen, and what is known that bears on this format."""
+    if intel.server() and not force:
+        try:
+            return intel.remote("GET", f"plan?format={fmt}")
+        except Exception as err:   # noqa: BLE001
+            print(f"  the server could not be asked ({err}); choosing from the copy here")
     con = intel.db()
     arms = assign(con, fmt)
     why = {}
     for v, arm in arms.items():
         e = con.execute("SELECT * FROM experiments WHERE variable = ?", (v,)).fetchone()
         why[v] = ("experiment open, arms kept even" if e["status"] == "open"
+                  else "waiting its turn, today's way" if e["status"] == "queued"
                   else "decided" if arm != DEFAULTS[v] else "today's way")
     for v, arm in (force or {}).items():
         arms[v], why[v] = arm, "set by hand"
@@ -408,7 +441,12 @@ def caption(meta, style=None, cta=None):
                 body.append(against_line(contra[0]))
     else:
         said = [written(no_elite(p)) for k, p in kinds if k != "end"]
-        if style == "detail":
+        if fmt in ("stat", "lesson", "product"):
+            # Short already, and the sentence is the whole point of it.
+            body = [s for s in said if s != "One number from this week."]
+            if fmt == "stat":
+                body.append("One number from this week's board. No pick attached.")
+        elif style == "detail":
             body = said
         else:
             # The headline, and the miss if there was one. A receipt that
@@ -535,6 +573,15 @@ def decide(variable, arm, why):
                 (arm, intel.stamp(), variable))
     con.execute("UPDATE experiments SET status = 'closed', closed = ?, verdict = ? WHERE id = ?",
                 (intel.stamp(), f"{arm}: {why}", e["id"]))
+    # The next in line opens.
+    for v in ORDER:
+        nxt = con.execute("SELECT * FROM experiments WHERE variable = ?", (v,)).fetchone()
+        if nxt and nxt["status"] == "open":
+            break
+        if nxt and nxt["status"] == "queued":
+            con.execute("UPDATE experiments SET status = 'open', opened = ? WHERE id = ?",
+                        (intel.stamp(), nxt["id"]))
+            break
     con.commit()
     export(con)
     print(f"{variable} is now {arm} (was {old}). Strategy {version(con)}.")
@@ -666,13 +713,18 @@ def site(days=28):
     """Traffic on priorline.io, when the key is saved. None when it is not
     set up or does not answer: the report says so and carries on."""
     f = CACHE / "site.json"
-    if not f.exists():
+    token = os.environ.get("VISITS_TOKEN") or os.environ.get("ADMIN_TOKEN")
+    if not f.exists() and not (intel.ON_SERVER and token):
         return None
     try:
-        cfg = json.loads(f.read_text(encoding="utf-8-sig"))
+        # On the server the API is this same process's neighbour and the
+        # token is already in its environment.
+        cfg = (json.loads(f.read_text(encoding="utf-8-sig")) if f.exists()
+               else {"api": "http://localhost:8000/api/v1", "key": token})
         req = urllib.request.Request(
             f"{cfg.get('api', API)}/visits/summary?days={days}",
-            headers={"User-Agent": "priorline-marketing", "X-Visits-Token": cfg["key"]})
+            headers={"User-Agent": "priorline-marketing", "X-Visits-Token": cfg["key"],
+                     "X-Admin-Token": cfg["key"]})
         with urllib.request.urlopen(req, timeout=30) as r:
             return json.load(r)
     except Exception as err:   # noqa: BLE001
@@ -697,6 +749,10 @@ def voice_used():
 
 
 # ------------------------------------------------------------------ report
+
+def dash(v, how):
+    return "-" if v is None else format(v, how)
+
 
 def pct(v, places=0):
     return "-" if v is None else f"{100 * v:.{places}f}%"
@@ -726,7 +782,29 @@ def gather(con):
                                                     "token_expires", "token_since", "backup",
                                                     "allowance_used")},
         "site": site(), "voice": voice_used(), "version": version(con),
+        "jobs": [con.execute("SELECT * FROM jobs WHERE name = ? ORDER BY id DESC",
+                             (n["name"],)).fetchone()
+                 for n in con.execute("SELECT DISTINCT name FROM jobs ORDER BY name").fetchall()],
+        "growth": con.execute("SELECT substr(taken_at, 1, 10) day, MAX(followers) followers "
+                              "FROM account GROUP BY day ORDER BY day").fetchall(),
+        "today": today_plan(con),
     }
+
+
+def today_plan(con):
+    """The day's ranked list and who is being talked about, when the content
+    side has run. Empty when it has not: the report says so."""
+    have = {r["name"] for r in con.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    if not {"content_plan", "trends"} <= have:
+        return {"day": None, "items": [], "trends": [], "found": None}
+    day = con.execute("SELECT MAX(day) d FROM content_plan").fetchone()["d"]
+    items = [json.loads(r["body"]) for r in con.execute(
+        "SELECT body FROM content_plan WHERE day = ? ORDER BY rank", (day,))] if day else []
+    tday = con.execute("SELECT MAX(day) d FROM trends").fetchone()["d"]
+    trends = con.execute("SELECT * FROM trends WHERE day = ? AND source != 'headline' "
+                         "ORDER BY CASE source WHEN 'looked up' THEN 0 ELSE 1 END, value DESC "
+                         "LIMIT 14", (tday,)).fetchall() if tday else []
+    return {"day": day, "items": items, "trends": trends, "found": intel.noted(con, "plan")}
 
 
 def by_format(rows):
@@ -783,7 +861,7 @@ def report():
                 "Interactions per reach |", "|---|---|---|---|---|---|---|---|---|"]
         for r in sorted(g["latest"], key=lambda r: r["posted_at"] or "", reverse=True)[:25]:
             age = r["hours_live"] or 0
-            out.append(f"| {(r['posted_at'] or '')[:10]} | {Path(r['path']).stem.replace('video-', '')} "
+            out.append(f"| {(r['posted_at'] or '')[:10]} | {intel.stem(r['path']).replace('video-', '')} "
                        f"| {r['format']} | {r['seconds'] or 0:.0f} | "
                        f"{age / 24:.0f}d | {r['reach'] or 0:.0f} | {r['views'] or 0:.0f} | "
                        f"{pct(metric(r, 'watched'))} ({metric(r, 'watch_seconds') or 0:.1f}s) | "
@@ -795,7 +873,7 @@ def report():
             few = " (too few to read)" if f["posts"] < MIN_ARM else ""
             out.append(f"| {f['format']}{few} | {f['posts']} | {f['reach']:.0f} | "
                        f"{pct(f['watched'])} | "
-                       f"{'-' if f['seconds'] is None else f'{f['seconds']:.1f}'} | "
+                       f"{dash(f['seconds'], '.1f')} | "
                        f"{pct(f['engaged'], 1)} |")
         out += ["", "Views are left out of every comparison on purpose: a pick on a famous "
                 "player is seen more whatever the video does."]
@@ -812,8 +890,7 @@ def report():
         out.append("|---|---|---|---|---|---|")
         for a in e["arms"]:
             out.append(f"| {a['arm']} | {e['made'][a['arm']]} | {a['posts']} | {a['reach']:.0f} | "
-                       f"{'-' if a['mean'] is None else f'{a['mean']:.3f}'} | "
-                       f"{'-' if a['median'] is None else f'{a['median']:.3f}'} |")
+                       f"{dash(a['mean'], '.3f')} | {dash(a['median'], '.3f')} |")
         out += ["", e["read"], ""]
 
     out += ["## What changed, and whether it helped", ""]
@@ -888,6 +965,11 @@ def report():
     out.append(f"- Adaptive selection (a bandit) waits until every arm of an experiment has "
                f"{BANDIT_AT} posts. Before that it would be learning from noise.")
 
+    td = g["today"]
+    if td["items"]:
+        out += ["", f"## What to make ({td['day']})", ""]
+        out += [f"{i}. {c['format']}: {c['subject'][:110]} ({c['rationale'][:120]})"
+                for i, c in enumerate(td["items"], 1)]
     out += ["", "## Cost", ""]
     month = dt.date.today().isoformat()[:7]
     chars = sum(a["voice_chars"] or 0 for a in g["made"] if (a["made_at"] or "")[:7] == month)
@@ -976,12 +1058,56 @@ def dashboard():
     out.append("<div class=tiles>" + "".join(
         f"<div class=tile><b>{esc(str(v))}</b><span>{esc(k)}</span></div>" for k, v in tiles) + "</div>")
 
+    # The morning's summary, in words, from what is actually on file.
+    td = g["today"]
+    words = []
+    if td["items"]:
+        made = sum(1 for c in td["items"] if c.get("can_make"))
+        trying = [c for c in td["items"] if any(
+            v not in DEFAULTS.values() for v in (c.get("arms") or {}).values())]
+        words.append(f"{td['found'].split(': ', 1)[-1].capitalize()} for {td['day']}. "
+                     f"{len(trying)} of them would try a new version; the rest are made "
+                     "today's way.")
+    fmts = by_format(g["latest"])
+    if len(fmts) > 1:
+        best = max((f for f in fmts if f["watched"] is not None), key=lambda f: f["watched"])
+        words.append(f"So far {best['format']} videos are watched furthest ({pct(best['watched'])} "
+                     f"on {best['posts']} post(s)), which is too few to act on.")
+    opened = [e for e in g["experiments"] if e["status"] == "open"]
+    if opened:
+        words.append("Being tried now: " + ", ".join(e["variable"] for e in opened)
+                     + ". Waiting their turn: "
+                     + (", ".join(e["variable"] for e in g["experiments"]
+                                  if e["status"] == "queued") or "nothing") + ".")
+    if words:
+        out.append("<h2>Today</h2>" + "".join(f"<p>{esc(w)}</p>" for w in words))
+    if td["items"]:
+        out.append(f"<h2>What to make, <em>{esc(td['day'])}</em></h2>")
+        out.append(table(["#", "Format", "Subject", "Why", "Score", "Version"],
+                         [[i, c["format"], c["subject"][:90], c["rationale"][:140],
+                           f"{c['score']:.2f}",
+                           ", ".join(f"{k}={v}" for k, v in (c.get("arms") or {}).items()
+                                     if v not in DEFAULTS.values()) or "today's way"]
+                          for i, c in enumerate(td["items"], 1)], (1, 2, 3, 5)))
+        out.append("<p class=dim>The commands to make each are in plan.md beside this file. "
+                   "Rendering spends voice credits, so it stays something I start.</p>")
+    if td["trends"]:
+        out.append("<h2>Who is being talked about</h2>")
+        out.append(table(["Player", "Signal", "What"],
+                         [[r["subject"], r["source"], r["note"]] for r in td["trends"]], (0, 1, 2)))
+        out.append("<p class=dim>Fantasy adds and drops from Sleeper, look-ups from Wikipedia "
+                   "page views. These say who is on people's minds, not what anyone watched.</p>")
+    if len(g["growth"]) > 1:
+        out.append("<h2>Followers</h2>")
+        out.append(table(["Day", "Followers"], [[r["day"], f"{r['followers']:.0f}"]
+                                                for r in g["growth"][-14:]]))
+
     out.append("<h2>Posts, <em>latest reading</em></h2><p class=dim>Ages differ. For looking, "
                "not comparing.</p>")
     rows = []
     for r in sorted(g["latest"], key=lambda r: r["posted_at"] or "", reverse=True):
         share = metric(r, "watched") or 0
-        rows.append([Path(r["path"]).stem.replace("video-", ""), r["format"],
+        rows.append([intel.stem(r["path"]).replace("video-", ""), r["format"],
                      (r["posted_at"] or "")[:10], f"{r['seconds'] or 0:.0f}s",
                      f"{(r['hours_live'] or 0) / 24:.0f}d", f"{r['reach'] or 0:.0f}",
                      f"{r['views'] or 0:.0f}",
@@ -1072,6 +1198,11 @@ def dashboard():
         rows.append(["voice service, used of allowed", f"{g['voice']['used']:,} of {g['voice']['limit']:,}"])
     rows += [[k.replace("_", " "), v or "not known"] for k, v in g["health"].items()]
     out.append(table(["", ""], rows, (0, 1)))
+    if g["jobs"]:
+        out.append("<h2>Scheduled work, <em>last run of each</em></h2>")
+        out.append(table(["Job", "Result", "Finished (UTC)", "Said"],
+                         [[j["name"], "ok" if j["ok"] else "FAILED", j["ended"] or "running",
+                           j["note"] or ""] for j in g["jobs"]], (0, 1, 3)))
     out.append("</main></body></html>")
     REPORTS.mkdir(parents=True, exist_ok=True)
     path = REPORTS / "dashboard.html"

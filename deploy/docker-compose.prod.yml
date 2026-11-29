@@ -69,6 +69,12 @@ services:
       # them never holds the token that can spend money. Unset, the admin
       # token still reads them.
       VISITS_TOKEN: ${VISITS_TOKEN:-}
+      # The marketing record: what was posted and how it did. It lives on this
+      # box so that it is read every hour whether or not my own machine is on.
+      # Unset, its routes answer 503 and nothing else changes.
+      MARKETING_TOKEN: ${MARKETING_TOKEN:-}
+      PRIORLINE_MARKETING: /marketing
+      MARKETING_SCRIPTS: /opt/scripts
       WEB_ORIGINS: ${WEB_ORIGINS:?set WEB_ORIGINS to the Vercel origin}
       WEB_ORIGIN_REGEX: ${WEB_ORIGIN_REGEX:-}
       # Caddy terminates the connection, so the client address arrives in
@@ -78,6 +84,11 @@ services:
       READ_RATE_LIMIT: ${READ_RATE_LIMIT:-60/minute}
     volumes:
       - ../services/training/artifacts:/artifacts:ro
+      # The marketing code is mounted, not copied, so the files that run here
+      # are the same ones that run on my machine. The record and the Instagram
+      # token are in ../marketing, which git ignores.
+      - ../scripts:/opt/scripts:ro
+      - ../marketing:/marketing
     depends_on:
       postgres:
         condition: service_healthy

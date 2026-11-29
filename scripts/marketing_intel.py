@@ -46,6 +46,7 @@ import csv
 import datetime as dt
 import hashlib
 import json
+import os
 import re
 import shutil
 import sqlite3
@@ -58,9 +59,13 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-CACHE = ROOT / "marketing" / ".cache"
-POSTS = ROOT / "marketing" / "social" / "posts"
-REPORTS = ROOT / "marketing" / "reports"
+# On the server the record lives in a folder of its own, mounted into the API
+# container, and PRIORLINE_MARKETING names it. On my machine it is marketing/.
+HOME = Path(os.environ.get("PRIORLINE_MARKETING") or ROOT / "marketing")
+ON_SERVER = bool(os.environ.get("PRIORLINE_MARKETING"))
+CACHE = HOME / ".cache"
+POSTS = HOME / "social" / "posts"
+REPORTS = HOME / "reports"
 DB = [CACHE / "marketing.db"]
 TOKEN = [CACHE / "instagram.json"]
 GRAPH = "https://graph.facebook.com/v21.0"
@@ -119,6 +124,9 @@ CREATE TABLE IF NOT EXISTS defaults (variable TEXT PRIMARY KEY, arm TEXT, since 
 CREATE TABLE IF NOT EXISTS decisions (
     id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT, variable TEXT, old TEXT, new TEXT,
     reason TEXT, evidence TEXT, undone TEXT);
+CREATE TABLE IF NOT EXISTS jobs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, started TEXT, ended TEXT, ok INTEGER,
+    note TEXT);
 """
 # Columns added since the first version. An old database gains them in place.
 ADDED = {"assets": {"parts": "TEXT", "facts": "TEXT", "arms": "TEXT", "strategy": "INTEGER"},
@@ -154,7 +162,8 @@ def db():
             pass                      # someone is writing; the next open sets it
     tables = {r["name"] for r in con.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
     if not {"assets", "snapshots", "experiments", "findings", "media", "captions",
-            "findings_history", "health", "account", "defaults", "decisions"} <= tables:
+            "findings_history", "health", "account", "defaults", "decisions",
+            "jobs"} <= tables:
         con.executescript(SCHEMA)
     for table, cols in ADDED.items():
         have = {r["name"] for r in con.execute(f"PRAGMA table_info({table})")}
@@ -173,6 +182,120 @@ def db():
 
 def norm(text):
     return re.sub(r"[^a-z0-9 ]", "", str(text or "").lower())[:60].strip()
+
+
+def leaf(path):
+    """A video's file name, whichever machine wrote the path. The videos are
+    made on Windows and the record is read on Linux."""
+    return re.split(r"[\\/]", str(path))[-1]
+
+
+def folder(path):
+    bits = re.split(r"[\\/]", str(path))
+    return bits[-2] if len(bits) > 1 else ""
+
+
+def stem(path):
+    return leaf(path).rsplit(".", 1)[0]
+
+
+# ------------------------------------------------------------- the server
+#
+# The record's home is the server, so that numbers are read every hour whether
+# or not my machine is on. My machine still makes the videos, so it tells the
+# server about each one and asks it which version to make next. With no
+# server.json everything below is skipped and the record stays local.
+
+def server():
+    if ON_SERVER or not OUTBOX[0]:
+        return None
+    f = CACHE / "server.json"
+    if not f.exists():
+        return None
+    try:
+        cfg = json.loads(f.read_text(encoding="utf-8-sig"))
+        return cfg if cfg.get("api") and cfg.get("key") else None
+    except ValueError:
+        return None
+
+
+def remote(method, path, body=None, raw=False, timeout=60):
+    """One call to the server's marketing routes. Raises on any failure: the
+    caller decides whether that matters."""
+    cfg = server()
+    req = urllib.request.Request(
+        f"{cfg['api'].rstrip('/')}/marketing/{path}", method=method,
+        data=None if body is None else json.dumps(body).encode(),
+        headers={"User-Agent": "priorline-marketing", "X-Marketing-Token": cfg["key"],
+                 "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        data = r.read()
+    return data if raw else json.loads(data)
+
+
+ASSET_COLS = ["id", "made_at", "path", "format", "objective", "player", "team", "game",
+              "market", "side", "tier", "hook", "script", "seconds", "scenes", "evidence",
+              "against", "voice", "music", "caption", "words", "voice_chars", "variants",
+              "result", "parts", "facts", "arms", "strategy"]
+
+
+def store(rows):
+    """Take videos made elsewhere into this record. Sent again, a video is
+    updated and never doubled, and its tie to a reel is left alone."""
+    con = db()
+    for r in rows:
+        vals = [r.get(c) for c in ASSET_COLS]
+        con.execute(f"INSERT INTO assets ({', '.join(ASSET_COLS)}) VALUES "
+                    f"({', '.join('?' * len(ASSET_COLS))}) ON CONFLICT(id) DO UPDATE SET "
+                    + ", ".join(f"{c} = excluded.{c}" for c in ASSET_COLS[1:]), vals)
+        if r.get("caption"):
+            keep_caption(con, r["id"], json.loads(r.get("arms") or "{}").get("caption")
+                         or "short", r["caption"])
+    con.commit()
+    con.close()
+    return len(rows)
+
+
+def push(quiet=False):
+    """Send the server every video on file here. Safe to run as often as I like."""
+    if not server():
+        if not quiet:
+            print("no server saved (marketing/.cache/server.json), so the record is local")
+        return 0
+    con = db()
+    rows = [{c: a[c] for c in ASSET_COLS} for a in con.execute("SELECT * FROM assets")]
+    con.close()
+    got = remote("POST", "assets", {"assets": rows})
+    if not quiet:
+        print(f"{got['stored']} video(s) on the server's record")
+    return got["stored"]
+
+
+def job(name):
+    """Run one piece of scheduled work and write down how it went."""
+    def wrap(fn):
+        def run(*a, **k):
+            con = db()
+            cur = con.execute("INSERT INTO jobs (name, started) VALUES (?, ?)", (name, stamp()))
+            con.commit()
+            jid, ok, said = cur.lastrowid, 1, ""
+            con.close()
+            try:
+                got = fn(*a, **k)
+                said = str(got)[:300] if got is not None else ""
+                return got
+            except Exception as err:   # noqa: BLE001
+                ok, said = 0, f"{type(err).__name__}: {err}"[:300]
+                return None
+            finally:
+                con = db()
+                con.execute("UPDATE jobs SET ended = ?, ok = ?, note = ? WHERE id = ?",
+                            (stamp(), ok, said, jid))
+                con.execute("DELETE FROM jobs WHERE id < ?", (jid - 2000,))
+                con.commit()
+                con.close()
+        return run
+    return wrap
 
 
 def note(con, key, value):
@@ -224,6 +347,12 @@ def register(path, meta):
         con.commit()
         con.close()
         path.with_name(path.stem + "-caption.txt").write_text(m["caption"] + "\n", encoding="utf-8")
+        if server():
+            try:
+                push(quiet=True)
+            except Exception as err:   # noqa: BLE001
+                print(f"  kept here; the server could not be told yet ({err}). "
+                      "`python scripts/marketing_intel.py push` sends it later.")
         return aid
     except Exception as err:   # noqa: BLE001
         print(f"  not recorded for the marketing report: {err}")
@@ -327,7 +456,7 @@ def link(key, url):
             tie(con, m["media_id"], row["id"], "by hand")
     con.commit()
     con.close()
-    print(f"{row['id']} ({Path(row['path']).name}) is {url}")
+    print(f"{row['id']} ({leaf(row['path'])}) is {url}")
 
 
 def tie(con, media_id, asset_id, how):
@@ -466,7 +595,7 @@ def config():
 
 
 def folder_day(path):
-    m = re.match(r"(\d{4}-\d{2}-\d{2})", Path(path).parent.name)
+    m = re.match(r"(\d{4}-\d{2}-\d{2})", folder(path))
     return dt.date.fromisoformat(m.group(1)) if m else None
 
 
@@ -505,7 +634,7 @@ def candidates(con, m):
         else:
             said = False
         if said:
-            out[a["path"]] = a          # the latest render of one file stands for it
+            out[f"{folder(a['path'])}/{leaf(a['path'])}"] = a   # latest render of one file
     return list(out.values())
 
 
@@ -798,11 +927,14 @@ def auto_renew(quiet=False):
 
 def backup(quiet=False):
     """A dated copy of the record on Drive, and the last fourteen kept."""
-    import post_outbox
-    box = post_outbox.where()
-    if box is None:
-        raise OSError("no Drive folder found")
-    out = box.parent / "PriorLine Marketing Record"
+    if ON_SERVER:
+        out = HOME / "backups"
+    else:
+        import post_outbox
+        box = post_outbox.where()
+        if box is None:
+            raise OSError("no Drive folder found")
+        out = box.parent / "PriorLine Marketing Record"
     out.mkdir(parents=True, exist_ok=True)
     target = out / f"marketing-{dt.date.today().isoformat()}.db"
     src = sqlite3.connect(DB[0])
@@ -813,7 +945,7 @@ def backup(quiet=False):
     src.close()
     for old in sorted(out.glob("marketing-*.db"))[:-14]:
         old.unlink()
-    know = ROOT / "marketing" / "knowledge.md"
+    know = HOME / "knowledge.md"
     if know.exists():
         shutil.copy2(know, out / know.name)
     con = db()
@@ -835,7 +967,7 @@ def unmatched():
         print(f"    {(m['caption'] or '').splitlines()[0][:90] if m['caption'] else ''}")
         for aid in json.loads(m["candidates"] or "[]"):
             a = con.execute("SELECT * FROM assets WHERE id = ?", (aid,)).fetchone()
-            print(f"    could be {aid}  {Path(a['path']).parent.name}/{Path(a['path']).name}")
+            print(f"    could be {aid}  {folder(a['path'])}/{leaf(a['path'])}")
     con.close()
 
 
@@ -853,6 +985,53 @@ def health():
     con.execute("PRAGMA busy_timeout=300")
     alerts(con)
     con.close()
+
+
+def sync(quiet=False):
+    """My machine's side of the arrangement, run by the hourly task when it is
+    on: videos up to the server, and the record, the dashboard, the report and
+    the day's plan down to Drive, which is the copy that is off the server."""
+    say = (lambda *a: None) if quiet else print
+    try:
+        say(f"{push(quiet=True)} video(s) on the server's record")
+        import post_outbox
+        box = post_outbox.where() if OUTBOX[0] else None
+        if box is not None:
+            keep = box.parent / "PriorLine Marketing Record"
+            keep.mkdir(parents=True, exist_ok=True)
+            (keep / f"marketing-{dt.date.today().isoformat()}.db").write_bytes(
+                remote("GET", "backup", raw=True, timeout=180))
+            for old in sorted(keep.glob("marketing-*.db"))[:-14]:
+                old.unlink()
+            for name, file in (("dashboard", "dashboard.html"), ("report", "report.md"),
+                               ("content", "plan.md")):
+                (keep / file).write_bytes(remote("GET", name, raw=True))
+            notes = remote("GET", "state")["alerts"]
+            f = box / "MARKETING NEEDS YOU.txt"
+            if notes:
+                f.write_text("\n\n".join(notes) + "\n", encoding="utf-8")
+            elif f.exists():
+                f.unlink()
+            say(f"record, dashboard, report and plan copied to {keep}")
+    except Exception as err:   # noqa: BLE001
+        say(f"could not reach the server: {err}")
+
+
+def claims():
+    """Videos already made whose words quote the elite hit rate without how
+    many picks it is on or what the prices needed. Those must not be posted
+    as they are: the caption beside each is right, the voice is not."""
+    con = db()
+    bad = [a for a in con.execute("SELECT * FROM assets ORDER BY made_at")
+           if re.search(r"percent of the time", a["script"] or "")
+           and "elite" in (a["script"] or "")
+           and "needed" not in a["script"]]
+    for a in bad:
+        print(f"{'POSTED ' if a['reel_id'] else 'not posted'}  {folder(a['path'])}/{leaf(a['path'])}")
+    print(f"{len(bad)} video(s) say the elite rate without its sample or what the prices "
+          "needed. Render those again before posting them.")
+    con.close()
+    return bad
 
 
 def schedule():
@@ -949,6 +1128,21 @@ def selftest():
         REPORTS = tmp
         strategy.REPORTS = tmp
         strategy.selftest(tmp)
+        import marketing_content
+        marketing_content.selftest(tmp)
+        # Videos made on one machine are taken into another's record once.
+        con = db()
+        rows = [{c: a[c] for c in ASSET_COLS} for a in con.execute("SELECT * FROM assets")]
+        n = con.execute("SELECT COUNT(*) FROM assets").fetchone()[0]
+        con.close()
+        assert store(rows) == n and store(rows) == n
+        con = db()
+        assert con.execute("SELECT COUNT(*) FROM assets").fetchone()[0] == n
+        assert con.execute("SELECT reel_id FROM assets WHERE id = ?", (aid,)).fetchone()[0] == "m1"
+        con.close()
+        assert leaf("C:\\a\\2026-11-26-x\\video-01.mp4") == "video-01.mp4"
+        assert folder("C:\\a\\2026-11-26-x\\video-01.mp4") == "2026-11-26-x"
+        assert folder_day("/m/2026-11-26-x/video-01.mp4") == dt.date(2026, 11, 26)
     print("\nselftest passed")
 
 
@@ -956,7 +1150,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     for name in ("backfill", "captions", "list", "pull", "selftest", "health", "renew",
-                 "unmatched", "backup", "schedule"):
+                 "unmatched", "backup", "schedule", "push", "claims"):
         sub.add_parser(name)
     p = sub.add_parser("collect")
     p.add_argument("--quiet", action="store_true")
@@ -973,12 +1167,23 @@ def main():
     elif a.cmd == "list":
         for r in db().execute("SELECT * FROM assets ORDER BY made_at"):
             print(f"{r['id']}  {r['format']:<8} {(r['seconds'] or 0):>3.0f}s  "
-                  f"{Path(r['path']).parent.name}/{Path(r['path']).name}"
+                  f"{folder(r['path'])}/{leaf(r['path'])}"
                   + (f"  -> {r['reel_url']}" if r["reel_url"] else ""))
     elif a.cmd == "link":
-        link(a.asset, a.url)
+        if server():
+            print(remote("POST", "link", {"asset": a.asset, "url": a.url})["said"])
+        else:
+            link(a.asset, a.url)
+    elif a.cmd == "push":
+        push()
+    elif a.cmd == "claims":
+        claims()
     elif a.cmd == "import":
         read_csv(a.file)
+    elif a.cmd in ("collect", "pull") and server():
+        # The server reads Instagram now. From here this only keeps the two
+        # ends in step: videos up, a copy of the record and the dashboard down.
+        sync(getattr(a, "quiet", False))
     elif a.cmd in ("collect", "pull"):
         quiet = getattr(a, "quiet", False)
         try:
@@ -994,11 +1199,17 @@ def main():
             if not quiet:
                 raise
     elif a.cmd == "health":
-        health()
+        if server():
+            print(remote("GET", "state")["text"])
+        else:
+            health()
     elif a.cmd == "renew":
         renew()
     elif a.cmd == "unmatched":
-        unmatched()
+        if server():
+            print(remote("GET", "state")["unmatched"])
+        else:
+            unmatched()
     elif a.cmd == "backup":
         backup()
     elif a.cmd == "schedule":

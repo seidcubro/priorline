@@ -1,0 +1,521 @@
+"""What to make a video about today, and why.
+
+Until now I chose every subject by hand. This reads what there is to work
+with and ranks it: the picks on the board, the picks that have just been
+graded, who people are looking up and picking up this week, the numbers on the
+board that sit at one end of the league, what has already been made, and what
+the format mix is short of.
+
+    python scripts/marketing_content.py trends      who is being talked about
+    python scripts/marketing_content.py board       remember today's board, grade old ones
+    python scripts/marketing_content.py plan        today's ranked list
+    python scripts/marketing_content.py selftest
+
+It chooses subjects. It never touches a pick: the side, the line and the tier
+come from the board as published, and a subject with no pick behind it is made
+as a statistic or a lesson, never dressed up as a prediction.
+
+Where the outside numbers come from, all public and none of them scraped:
+Sleeper's trending-players list (who fantasy players are adding), Wikipedia's
+page-view counts (who people are looking up), and ESPN's public headline feed.
+They say who is being talked about. They do not say what anyone watched.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import re
+import statistics
+import sys
+import urllib.parse
+import urllib.request
+
+import marketing_intel as intel
+import marketing_strategy as strategy
+
+API = strategy.API
+AGENT = {"User-Agent": "priorline-marketing"}
+TOP = 8                       # how long the day's list is
+# What a week of posts should be made of. A starting point to be tested, not a
+# finding: nothing here has been measured yet.
+MIX = {"pick": 0.25, "receipt": 0.20, "stat": 0.15, "best": 0.10, "lesson": 0.10,
+       "product": 0.10, "miss": 0.05, "called": 0.05}
+# The formats build_video.py can make today. The rest are ranked and shown as
+# waiting, so the list is honest about what the mix is short of.
+CAN_MAKE = {"pick", "called", "miss", "receipt", "best", "stat", "lesson", "product"}
+WEIGHTS = {"relevance": 0.25, "timeliness": 0.20, "credibility": 0.20, "freshness": 0.15,
+           "need": 0.15, "cost": 0.05}
+# Rough voice cost of each format, in characters, for the cost term.
+CHARS = {"pick": 700, "called": 750, "miss": 600, "receipt": 800, "best": 900, "stat": 350,
+         "lesson": 450, "product": 450}
+LESSONS = [
+    ("What the price needs", "A pick at minus 150 has to win 60 percent of the time just to "
+     "break even. That is why every hit rate on PriorLine sits beside what its prices needed."),
+    ("Why the middle game, not the average", "One 60 yard run drags a rushing average up for "
+     "weeks. The line is set near the average. The usual game lands under it."),
+    ("What a tier is", "Every prop on the board is ranked by how far our number sits from the "
+     "line, as a share of the line. The widest fifth are the elite picks."),
+    ("Why we show the losses", "A record with only wins in it is an advert. Every pick here is "
+     "graded at the line we posted, and the misses stay up."),
+    ("What a prior is", "Before a line is posted we already have a number for the player. The "
+     "pick is the gap between our prior and their line."),
+]
+PRODUCT = [
+    ("The board", "Every prop for the week on one page, ranked, with the numbers under each "
+     "pick and the price it needs."),
+    ("The track record", "Every pick this season, graded, by tier and by market, with the hit "
+     "rate beside what the prices needed."),
+    ("A player page", "One player: his last ten games against the line, our number, and every "
+     "pick we have made on him."),
+]
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS trends (
+    day TEXT, source TEXT, subject TEXT, value REAL, note TEXT,
+    PRIMARY KEY (day, source, subject));
+CREATE TABLE IF NOT EXISTS board (
+    player_id INTEGER, player TEXT, market TEXT, side TEXT, line REAL, tier TEXT,
+    kickoff TEXT, game TEXT, star REAL, chance REAL, seen TEXT, actual REAL, hit INTEGER,
+    PRIMARY KEY (player_id, market, kickoff));
+CREATE TABLE IF NOT EXISTS content_plan (
+    day TEXT, rank INTEGER, format TEXT, subject TEXT, score REAL, body TEXT,
+    PRIMARY KEY (day, rank));
+"""
+
+
+def db():
+    con = intel.db()
+    have = {r["name"] for r in con.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    if not {"trends", "board", "content_plan"} <= have:
+        con.executescript(SCHEMA)
+    return con
+
+
+def get(url, **q):
+    if q:
+        url += "?" + urllib.parse.urlencode(q)
+    with urllib.request.urlopen(urllib.request.Request(url, headers=AGENT), timeout=40) as r:
+        return json.load(r)
+
+
+def today():
+    return intel.now().date().isoformat()
+
+
+def game_day(kickoff):
+    """The day a game is played on, as people say it. Kick-off is kept in UTC,
+    where a Monday night game is already Tuesday."""
+    return (dt.datetime.fromisoformat(kickoff[:19]) - dt.timedelta(hours=5)).date().isoformat()
+
+
+# -------------------------------------------------------------------- board
+
+def remember(con, edges=None):
+    """Keep the elite and strong picks of today's board, so that tomorrow
+    there is something to grade and to make a receipt from."""
+    edges = edges if edges is not None else get(f"{API}/edges", limit=500)["edges"]
+    n = 0
+    for e in edges:
+        if e["edge_tier"] not in ("elite", "strong"):
+            continue
+        game = f"{e['away_team'].split()[-1]} at {e['home_team'].split()[-1]}"
+        con.execute(
+            "INSERT INTO board (player_id, player, market, side, line, tier, kickoff, game, star, "
+            "chance, seen) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(player_id, market, kickoff) DO UPDATE SET side = excluded.side, "
+            "line = excluded.line, tier = excluded.tier, chance = excluded.chance",
+            (e["player_id"], e["player_name"], e["market_code"], e["recommended_side"],
+             float(e["line"]), e["edge_tier"], e["commence_time"][:19], game,
+             e.get("star_score") or 0, e.get("win_prob"), today()))
+        n += 1
+    con.commit()
+    return n
+
+
+def grade(con, history=None):
+    """Fill in how remembered picks finished, from the public graded record."""
+    cut = intel.stamp(intel.now() - dt.timedelta(hours=5))
+    rows = con.execute("SELECT * FROM board WHERE hit IS NULL AND kickoff < ? AND kickoff > ?",
+                       (cut, intel.stamp(intel.now() - dt.timedelta(days=9)))).fetchall()
+    done = 0
+    for pid in {r["player_id"] for r in rows}:
+        try:
+            past = history(pid) if history else get(f"{API}/players/{pid}/edge_history",
+                                                    limit=12)["history"]
+        except Exception:   # noqa: BLE001
+            continue
+        for r in rows:
+            if r["player_id"] != pid:
+                continue
+            day = dt.datetime.fromisoformat(r["kickoff"])
+            for h in past:
+                # Kick-off is kept in UTC, so a night game's date is a day on.
+                gap = (day.date() - dt.date.fromisoformat(str(h["game_date"])[:10])).days
+                if h["market_code"] == r["market"] and gap in (0, 1) and h.get("hit") is not None:
+                    con.execute("UPDATE board SET actual = ?, hit = ?, tier = ? WHERE player_id = ? "
+                                "AND market = ? AND kickoff = ?",
+                                (h["actual"], int(bool(h["hit"])), h["edge_tier"], pid,
+                                 r["market"], r["kickoff"]))
+                    done += 1
+                    break
+    con.commit()
+    return done
+
+
+# ------------------------------------------------------------------- trends
+
+def sleeper_names():
+    """Sleeper's id for a player, to his name. Large, so kept for a week."""
+    f = intel.CACHE / "sleeper_players.json"
+    if f.exists() and (intel.now().timestamp() - f.stat().st_mtime) < 7 * 86400:
+        return json.loads(f.read_text(encoding="utf-8"))
+    raw = get("https://api.sleeper.app/v1/players/nfl")
+    names = {k: v.get("full_name") for k, v in raw.items() if v.get("full_name")}
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(json.dumps(names), encoding="utf-8")
+    return names
+
+
+def trends(con, quiet=False):
+    """Who is being talked about today. Each source fails on its own."""
+    day, got = today(), {}
+
+    def keep(source, subject, value, note=""):
+        con.execute("INSERT OR REPLACE INTO trends (day, source, subject, value, note) "
+                    "VALUES (?, ?, ?, ?, ?)", (day, source, subject, value, note))
+        got[source] = got.get(source, 0) + 1
+    try:
+        names = sleeper_names()
+        for kind in ("add", "drop"):
+            for row in get(f"https://api.sleeper.app/v1/players/nfl/trending/{kind}",
+                           lookback_hours=24, limit=40):
+                if names.get(row["player_id"]):
+                    keep(f"sleeper {kind}s", names[row["player_id"]], row["count"],
+                         f"{row['count']:,} fantasy teams {kind}ed him in a day")
+    except Exception as err:   # noqa: BLE001
+        intel.note(con, "trend_sleeper", f"failed: {err}")
+    try:
+        heads = get("https://site.api.espn.com/apis/site/v2/sports/football/nfl/news",
+                    limit=50)["articles"]
+        for a in heads:
+            keep("headline", a["headline"][:160], 1, (a.get("published") or "")[:10])
+    except Exception as err:   # noqa: BLE001
+        intel.note(con, "trend_espn", f"failed: {err}")
+    # Page views only for players there is something to say about.
+    who = {r["player"] for r in con.execute(
+        "SELECT DISTINCT player FROM board WHERE kickoff > ?",
+        (intel.stamp(intel.now() - dt.timedelta(days=5)),))}
+    end = intel.now().date() - dt.timedelta(days=1)
+    start = end - dt.timedelta(days=9)
+    for name in sorted(who)[:60]:
+        try:
+            page = urllib.parse.quote(name.replace(" ", "_"), safe="")
+            items = get("https://wikimedia.org/api/rest_v1/metrics/pageviews/per-article/"
+                        f"en.wikipedia/all-access/user/{page}/daily/"
+                        f"{start:%Y%m%d}/{end:%Y%m%d}")["items"]
+            views = [i["views"] for i in items]
+            if len(views) >= 4:
+                base = statistics.median(views[:-1]) or 1
+                keep("looked up", name, views[-1] / base,
+                     f"{views[-1]:,} page views yesterday, {views[-1] / base:.1f} times his usual")
+        except Exception:   # noqa: BLE001
+            continue        # no page under that exact name; nothing to learn
+    intel.note(con, "trends", f"{day}: " + ", ".join(f"{n} {s}" for s, n in got.items()))
+    con.commit()
+    if not quiet:
+        print(intel.noted(con, "trends"))
+    return got
+
+
+def heat(con, name):
+    """How much a player is being talked about today, 0 to 1, and why."""
+    rows = con.execute("SELECT * FROM trends WHERE day >= ? AND (subject = ? OR "
+                       "(source = 'headline' AND subject LIKE ?))",
+                       (intel.stamp(intel.now() - dt.timedelta(days=2))[:10], name,
+                        f"%{name.split()[-1]}%")).fetchall()
+    score, why = 0.0, []
+    for r in rows:
+        if r["source"].startswith("sleeper"):
+            score += 0.4
+            why.append(r["note"])
+        elif r["source"] == "looked up" and r["value"] >= 1.5:
+            score += min(0.5, 0.2 * r["value"])
+            why.append(r["note"])
+        elif r["source"] == "headline" and name.split()[-1] in r["subject"]:
+            score += 0.3
+            why.append(f"in the news: {r['subject'][:80]}")
+    return min(score, 1.0), list(dict.fromkeys(why))[:2]
+
+
+# ------------------------------------------------------------ opportunities
+
+def inventory(con):
+    """What has been made in the last two weeks, and of whom."""
+    since = (dt.datetime.now() - dt.timedelta(days=14)).isoformat()
+    rows = con.execute("SELECT format, player, market, made_at FROM assets WHERE made_at >= ?",
+                       (since,)).fetchall()
+    share = {f: sum(1 for r in rows if r["format"] == f) / max(len(rows), 1) for f in MIX}
+    return rows, share
+
+
+def candidates(con, why=None, now=None):
+    now = now or intel.now()
+    out = []
+    # Picks still to be played.
+    for r in con.execute("SELECT * FROM board WHERE kickoff > ? AND kickoff < ? AND hit IS NULL",
+                         (intel.stamp(now), intel.stamp(now + dt.timedelta(days=4)))):
+        hours = (dt.datetime.fromisoformat(r["kickoff"]) - now).total_seconds() / 3600
+        out.append({"format": "pick", "subject": f"{r['player']} {r['side']} {r['line']:g} "
+                    f"{r['market']}", "player": r["player"], "market": r["market"],
+                    "tier": r["tier"], "star": r["star"] or 0, "game": r["game"],
+                    "kickoff": r["kickoff"],
+                    "timeliness": 1.0 if hours <= 30 else max(0.3, 1 - (hours - 30) / 96),
+                    "credibility": 1.0 if r["tier"] == "elite" else 0.6,
+                    "objective": "explain a pick before the game"})
+    # Picks just graded, right and wrong.
+    for r in con.execute("SELECT * FROM board WHERE hit IS NOT NULL AND kickoff > ?",
+                         (intel.stamp(now - dt.timedelta(days=4)),)):
+        if r["tier"] != "elite":
+            continue
+        days = (now - dt.datetime.fromisoformat(r["kickoff"])).total_seconds() / 86400
+        out.append({"format": "called" if r["hit"] else "miss",
+                    "subject": f"{r['player']} {r['side']} {r['line']:g} {r['market']}: "
+                               f"finished with {r['actual']:g}",
+                    "player": r["player"], "market": r["market"], "tier": r["tier"],
+                    "star": r["star"] or 0, "game": r["game"], "kickoff": r["kickoff"],
+                    "timeliness": max(0.2, 1 - days / 4), "credibility": 1.0,
+                    "objective": "show a pick that came in" if r["hit"]
+                    else "show a pick that lost, and why"})
+    # A day with enough graded picks is a receipt.
+    days = {}
+    for r in con.execute("SELECT * FROM board WHERE hit IS NOT NULL AND kickoff > ?",
+                         (intel.stamp(now - dt.timedelta(days=4)),)):
+        days.setdefault(game_day(r["kickoff"]), []).append(r)
+    for day, rows in days.items():
+        if len(rows) >= 3:
+            won = sum(r["hit"] for r in rows)
+            age = (now.date() - dt.date.fromisoformat(day)).days
+            out.append({"format": "receipt", "subject": f"{day}: {won} of {len(rows)} elite and "
+                        "strong picks came in", "player": None, "market": None, "tier": None,
+                        "star": max(r["star"] or 0 for r in rows), "game": None, "kickoff": day,
+                        "timeliness": max(0.2, 1 - age / 4), "credibility": 1.0,
+                        "objective": "show a whole card, wins and losses"})
+    # A day with several elite picks ahead is a highlights reel.
+    ahead = {}
+    for r in con.execute("SELECT * FROM board WHERE kickoff > ? AND tier = 'elite' AND "
+                         "hit IS NULL", (intel.stamp(now),)):
+        ahead.setdefault(game_day(r["kickoff"]), []).append(r)
+    for day, rows in ahead.items():
+        if len(rows) >= 4:
+            out.append({"format": "best", "subject": f"{day}: the {len(rows)} elite picks",
+                        "player": None, "market": None, "tier": "elite",
+                        "star": max(r["star"] or 0 for r in rows), "game": None, "kickoff": day,
+                        "timeliness": 0.8, "credibility": 1.0,
+                        "objective": "send people to the board"})
+    # Numbers on the board at one end of the league.
+    seen = set()
+    for key, v in (why or {}).items():
+        for s in v.get("says", []):
+            m = re.search(r"\b(the|2nd|3rd) (fewest|most|lowest|highest) in the league", s)
+            if m and s not in seen:
+                seen.add(s)
+                out.append({"format": "stat", "subject": s, "player": None, "market": None,
+                            "tier": None, "star": 0, "game": None, "kickoff": None,
+                            "timeliness": 0.6, "credibility": 0.9 if m.group(1) == "the" else 0.7,
+                            "objective": "be known for numbers, not only picks",
+                            "from": key})
+    # The evergreen ones, so the mix is never only picks.
+    for title, text in LESSONS:
+        out.append({"format": "lesson", "subject": title, "text": text, "player": None,
+                    "market": None, "tier": None, "star": 0, "game": None, "kickoff": None,
+                    "timeliness": 0.4, "credibility": 0.8,
+                    "objective": "teach one idea the record depends on"})
+    for title, text in PRODUCT:
+        out.append({"format": "product", "subject": title, "text": text, "player": None,
+                    "market": None, "tier": None, "star": 0, "game": None, "kickoff": None,
+                    "timeliness": 0.4, "credibility": 0.8,
+                    "objective": "show what is on the site"})
+    return out
+
+
+def score(con, items):
+    made, share = inventory(con)
+    top_star = max([c["star"] for c in items] + [1])
+    for c in items:
+        hot, why = heat(con, c["player"]) if c["player"] else (0.0, [])
+        c["relevance"] = min(1.0, 0.7 * (c["star"] / top_star) + 0.5 * hot) if c["player"] \
+            else 0.45
+        dup = [m for m in made if m["format"] == c["format"]
+               and ((c["player"] and m["player"] == c["player"])
+                    or (not c["player"] and c["format"] in ("lesson", "product", "stat")))]
+        same_subject = con.execute("SELECT 1 FROM assets WHERE objective = ? AND hook LIKE ?",
+                                   (c["objective"], f"%{c['subject'][:24]}%")).fetchone()
+        c["freshness"] = 0.0 if same_subject else (0.35 if dup and c["player"] else
+                                                   max(0.2, 1 - 0.25 * len(dup)))
+        c["need"] = max(0.0, min(1.0, 0.5 + 3 * (MIX.get(c["format"], 0) - share.get(c["format"], 0))))
+        c["cost"] = 1 - CHARS.get(c["format"], 700) / 1000
+        c["score"] = sum(WEIGHTS[k] * c[k] for k in WEIGHTS)
+        c["can_make"] = c["format"] in CAN_MAKE
+        bits = []
+        if c["tier"]:
+            bits.append(f"{c['tier']} pick")
+        bits += why
+        if c["need"] > 0.6:
+            bits.append(f"the last two weeks are short of this format "
+                        f"({share.get(c['format'], 0):.0%} against {MIX.get(c['format'], 0):.0%})")
+        if c["freshness"] < 0.5:
+            bits.append("already covered recently")
+        c["rationale"] = "; ".join(bits) or "keeps the mix from being only picks"
+    return sorted(items, key=lambda c: -c["score"])
+
+
+def choose(ranked, top=TOP):
+    """The day's list: best first, but no more than two of a format and one of
+    a player, so that the list is a week's variety and not eight pick videos."""
+    out, formats, players = [], {}, set()
+    for c in ranked:
+        if formats.get(c["format"], 0) >= 2 or (c["player"] and c["player"] in players):
+            continue
+        formats[c["format"]] = formats.get(c["format"], 0) + 1
+        if c["player"]:
+            players.add(c["player"])
+        out.append(c)
+        if len(out) == top:
+            break
+    return out
+
+
+def command(c, day):
+    """What I would type to make it. Rendering costs voice credits, so it
+    stays something I start."""
+    music = '--engine eleven --music "<the beat>"'
+    if c["format"] == "pick":
+        return (f"python scripts/build_posts.py game --players \"{c['player']}:{c['market']}\" "
+                f"--name {day}-plan ; python scripts/build_video.py "
+                f"marketing/social/posts/{day}-plan --player \"{c['player']}\" {music}")
+    if c["format"] in ("called", "miss"):
+        flag = "--called" if c["format"] == "called" else "--missed"
+        return (f"python scripts/build_video.py marketing/social/posts/{day}-{c['format']} "
+                f"{flag} \"{c['player']}:{c['market']}\" --since {c['kickoff'][:10]} {music}")
+    if c["format"] in ("stat", "lesson", "product"):
+        return (f"python scripts/build_video.py marketing/social/posts/{day}-{c['format']} "
+                f"--card {c['format']} --say \"{c.get('text') or c['subject']}\" "
+                f"--title \"{c['subject'][:40]}\" {music}")
+    if c["format"] == "receipt":
+        return f"python scripts/build_video.py marketing/social/posts/<the posted folder> --receipt {music}"
+    return f"python scripts/build_video.py marketing/social/posts/<the day's folder> --best {music}"
+
+
+def plan(con=None, quiet=False, why=None):
+    """Rank everything there is and keep the day's list."""
+    con = con or db()
+    try:
+        why = why if why is not None else get(f"{API}/edges/why")["why"]
+    except Exception:   # noqa: BLE001
+        why = {}
+    ranked = score(con, candidates(con, why))
+    picked = choose(ranked)
+    day = today()
+    con.execute("DELETE FROM content_plan WHERE day = ?", (day,))
+    lines = [f"# Content plan, {day}", "",
+             f"{len(ranked)} things could be made today. These {len(picked)} rank highest, "
+             "with no more than two of a format and one of a player.", ""]
+    for i, c in enumerate(picked, 1):
+        arms = strategy.assign(con, c["format"])
+        c["arms"], c["command"] = arms, command(c, day)
+        con.execute("INSERT INTO content_plan (day, rank, format, subject, score, body) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (day, i, c["format"], c["subject"], c["score"], json.dumps(c)))
+        lines += [f"## {i}. {c['format']}: {c['subject']}", "",
+                  f"- Why: {c['rationale']}", f"- For: {c['objective']}",
+                  f"- Score {c['score']:.2f} (" + ", ".join(f"{k} {c[k]:.2f}" for k in WEIGHTS)
+                  + ")",
+                  "- Version: " + (", ".join(f"{k} = {v}" for k, v in arms.items()) or "none"),
+                  f"- Make it: `{c['command']}`", ""]
+    lines += ["The mix this is steering toward is a starting point, not a finding: "
+              + ", ".join(f"{f} {s:.0%}" for f, s in MIX.items()) + "."]
+    intel.note(con, "plan", f"{day}: {len(ranked)} found, {len(picked)} chosen")
+    con.commit()
+    intel.REPORTS.mkdir(parents=True, exist_ok=True)
+    path = intel.REPORTS / f"plan-{day}.md"
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    if not quiet:
+        print("\n".join(lines))
+    return picked
+
+
+def latest(con):
+    day = con.execute("SELECT MAX(day) d FROM content_plan").fetchone()["d"]
+    return day, [json.loads(r["body"]) for r in con.execute(
+        "SELECT body FROM content_plan WHERE day = ? ORDER BY rank", (day,))] if day else []
+
+
+def selftest(tmp):
+    con = db()
+    now = intel.now()
+    kick = intel.stamp(now + dt.timedelta(hours=20))
+    old = intel.stamp(now - dt.timedelta(days=1))
+    edges = [{"edge_tier": t, "player_id": i, "player_name": n, "market_code": "recs",
+              "recommended_side": "under", "line": 4.5, "commence_time": kick + "+00:00",
+              "away_team": "Chicago Bears", "home_team": "Detroit Lions", "star_score": s,
+              "win_prob": 0.6}
+             for i, (n, t, s) in enumerate([("Big Star", "elite", 300), ("Small Name", "elite", 20),
+                                            ("Third Man", "strong", 150), ("Left Out", "small", 400)])]
+    assert remember(con, edges) == 3 and remember(con, edges) == 3
+    assert con.execute("SELECT COUNT(*) FROM board").fetchone()[0] == 3
+    # A pick from yesterday, graded from the record.
+    con.execute("INSERT INTO board (player_id, player, market, side, line, tier, kickoff, game, "
+                "star, seen) VALUES (9, 'Old Pick', 'recs', 'over', 1.5, 'elite', ?, 'A at B', "
+                "200, ?)", (old, old[:10]))
+    hist = lambda pid: [{"market_code": "recs", "game_date": old[:10], "hit": False,   # noqa: E731
+                         "actual": 0.0, "edge_tier": "elite"}]
+    assert grade(con, hist) == 1
+    con.execute("INSERT OR REPLACE INTO trends VALUES (?, 'sleeper adds', 'Small Name', 9000, "
+                "'9,000 fantasy teams added him in a day')", (today(),))
+    con.commit()
+    why = {"x|recs": {"says": ["The Lions allow 7.2 catches a game, the most in the league.",
+                               "He draws 20% of his team's targets."]}}
+    ranked = score(con, candidates(con, why))
+    kinds = {c["format"] for c in ranked}
+    assert {"pick", "miss", "stat", "lesson", "product"} <= kinds, kinds
+    assert not any(c["player"] == "Left Out" for c in ranked)
+    small = next(c for c in ranked if c["player"] == "Small Name")
+    assert "fantasy teams" in small["rationale"] and small["relevance"] > 0.2
+    picked = choose(ranked)
+    assert len({c["player"] for c in picked if c["player"]}) == sum(1 for c in picked if c["player"])
+    assert max(sum(1 for c in picked if c["format"] == f) for f in kinds) <= 2
+    got = plan(con, quiet=True, why=why)
+    assert got and latest(con)[1][0]["subject"] == got[0]["subject"]
+    # Made once already: the same subject drops down the list.
+    first = got[0]
+    con.execute("INSERT INTO assets (id, format, player, market, made_at, path, objective, hook) "
+                "VALUES ('z1', ?, ?, ?, ?, 'x/y/video.mp4', ?, ?)",
+                (first["format"], first["player"], first["market"],
+                 dt.datetime.now().isoformat(), first["objective"], first["subject"]))
+    con.commit()
+    again = score(con, candidates(con, why))
+    same = next(c for c in again if c["subject"] == first["subject"])
+    assert same["score"] < first["score"], (same["score"], first["score"])
+    con.close()
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("cmd", choices=["trends", "board", "plan", "selftest"])
+    a = ap.parse_args()
+    con = db()
+    if a.cmd == "trends":
+        trends(con)
+    elif a.cmd == "board":
+        print(f"{remember(con)} picks remembered, {grade(con)} graded")
+    elif a.cmd == "plan":
+        plan(con)
+    elif a.cmd == "selftest":
+        intel.selftest()
+
+
+if __name__ == "__main__":
+    sys.modules.setdefault("marketing_content", sys.modules["__main__"])
+    main()

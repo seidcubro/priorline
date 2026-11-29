@@ -147,7 +147,11 @@ def db():
     # dashboard run beside it would wait and then fail. So everything below
     # looks first and writes only what is missing. WAL lets a reader read
     # while the collector writes.
-    con.execute("PRAGMA journal_mode=WAL")
+    if con.execute("PRAGMA journal_mode").fetchone()[0].lower() != "wal":
+        try:
+            con.execute("PRAGMA journal_mode=WAL")
+        except sqlite3.OperationalError:
+            pass                      # someone is writing; the next open sets it
     tables = {r["name"] for r in con.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
     if not {"assets", "snapshots", "experiments", "findings", "media", "captions",
             "findings_history", "health", "account", "defaults", "decisions"} <= tables:
@@ -754,8 +758,11 @@ def alerts(con, say=print):
     if loose:
         lines.append(f"{loose} reel(s) could be more than one video. Run "
                      "`python scripts/marketing_intel.py unmatched` and `link` them.")
-    note(con, "alerts", json.dumps(lines))
-    con.commit()
+    try:
+        note(con, "alerts", json.dumps(lines))
+        con.commit()
+    except sqlite3.OperationalError:
+        con.rollback()                # the collector is writing; it keeps its own
     try:
         import post_outbox
         box = post_outbox.where() if OUTBOX[0] else None
@@ -842,6 +849,8 @@ def health():
     row = con.execute("SELECT * FROM account ORDER BY taken_at DESC").fetchone()
     if row:
         print(f"{'followers':<28} {row['followers']:.0f}")
+    # Looking must not queue behind the collector.
+    con.execute("PRAGMA busy_timeout=300")
     alerts(con)
     con.close()
 

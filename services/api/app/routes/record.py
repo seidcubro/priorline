@@ -56,6 +56,37 @@ BREAKEVEN_SQL = """AVG(CASE
                    END) AS breakeven"""
 
 
+# What the replay is, served with it so that nothing quoting it has to guess.
+#
+# There are three different records and they answer different questions. What
+# was published, graded at the line it was published at, is /record/by_tier
+# with source=live. What a model refit on earlier seasons would have picked is
+# source=backtest. This one is neither: it is this season's own picks, at their
+# own prices, sorted into tiers by the rule the board uses today. It is the
+# right figure for "how good is an elite pick as I would make it now", and the
+# wrong one for "what did the site tell people at the time".
+#
+# The two rules listed do not go back in time. Each needs something that was
+# not kept for earlier weeks, so the replay leaves the picks they would have
+# lifted in the tier the ranking alone gives them. The figure is therefore the
+# ranking rule's record, and says nothing yet about those two.
+REPLAY_BASIS = {
+    "kind": "current rule, applied back over this season",
+    "is": ("This season's graded picks at the prices they were offered at, tiered by "
+           "the ranking rule the board uses today, each week decided only from what "
+           "was known before it."),
+    "is_not": ("What was published at the time. The tiering rule changed during the "
+               "season, so the tier a pick carried when it was posted is a different "
+               "record: /record/by_tier with source=live."),
+    "not_applied": [
+        "Passing touchdown picks lifted to elite at a 60% chance or better "
+        "(on the board since 26 November 2026).",
+        "Carries unders lifted when a usual starting lineman is out "
+        "(on the board since 27 November 2026).",
+    ],
+}
+
+
 def _rows(sql: str, params: dict) -> list[dict]:
     with engine.connect() as conn:
         return [dict(r) for r in conn.execute(text(sql), params).mappings()]
@@ -215,7 +246,7 @@ def record_replay():
         """, {})
     except SQLAlchemyError:
         rows = []
-    return {"ok": True, "tiers": rows}
+    return {"ok": True, "tiers": rows, "basis": REPLAY_BASIS}
 
 
 @router.get("/record/leaders")

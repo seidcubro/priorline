@@ -150,8 +150,8 @@ export function Privacy() {
         The short version: this site does not know who you are and is not
         trying to find out. There are no accounts, no cookies, no advertising,
         and no outside analytics or tracking scripts. It counts visits itself,
-        in a way that cannot be traced back to you, and how that works is set
-        out below.
+        without storing your address or anything that names you, and how that
+        works, including its limits, is set out below.
       </p>
 
       <h2>What is not collected</h2>
@@ -194,8 +194,13 @@ export function Privacy() {
           stored with it. The key is replaced every week and the old one is
           deleted, after which nobody, including me, can connect that
           week&rsquo;s codes to an address, to a person, or to any other week.
-          Nothing is saved in your browser to do this. The counts are kept for
-          about 400 days and are never shared or sold.
+          Until then the code is a pseudonym, not anonymity: during its own
+          week, someone holding both the key and an address could work out
+          which code that address produces, and the access log described
+          above does hold addresses for a short time. I do not do that and
+          have no reason to, but I will not claim it is impossible. Nothing is
+          saved in your browser to do this. The counts are kept for about 400
+          days and are never shared or sold.
         </li>
         <li>
           <b>Rate limiting.</b> To stop one visitor from overloading the

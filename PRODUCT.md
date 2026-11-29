@@ -83,9 +83,11 @@ part of the positioning, not a bug in the copy.
 - **No accounts, no payments, no email capture today.** Whether that stays true is
   explicitly undecided and was not claimed as a commitment. Future work may introduce
   them; it may not assume they are forbidden, and it may not assume they are coming.
-- **No analytics.** As of `docs/GROWTH.md` (September 2026) nothing measures traffic,
-  so every audience and engagement number is currently unfalsifiable. Self-hosted
-  Umami on the existing box is the recorded intent, not yet done.
+- **Visits are counted, and only just.** From 29 November 2026 the site counts its own
+  visits with no cookie and nothing kept in the browser (`apps/web/src/lib/visits.ts`,
+  `services/api/app/routes/visits.py`). It took the place of the self-hosted Umami that
+  `docs/GROWTH.md` recorded as the intent. Before that date there is no traffic data,
+  and a visitor cannot be followed past the end of a week by design.
 - **Model accuracy target, not current state:** the author's stated goal is every
   market correct at least 55% of the time. The live record is well below that in most
   markets. Copy must never present the target as the result.
@@ -128,7 +130,7 @@ Absent, and not to be invented:
 - No customers, testimonials, case studies, press mentions, logos-of-companies, user
   counts, revenue, or pricing. None of these exist in any form.
 - No user research, no interviews, no usability testing.
-- No traffic data at all until analytics ship.
+- No traffic data before 29 November 2026.
 
 ## Product Principles
 

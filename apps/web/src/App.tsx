@@ -14,6 +14,7 @@ import { Link, NavLink, Outlet, useLocation } from "react-router-dom";
 import Logo from "./components/Logo";
 import { asPct, useHeadlineRecord } from "./lib/headline-record";
 import { usePageMeta } from "./lib/page-meta";
+import { useVisits } from "./lib/visits";
 
 const NAV = [
   { to: "/signals", label: "Signals" },
@@ -72,6 +73,8 @@ export default function App() {
   // Title, description and canonical for whichever route is showing. A page
   // that names itself (a player) calls this again with its own.
   usePageMeta();
+  // One count a page, with no cookie and nothing kept in the browser.
+  useVisits();
   const { pathname } = useLocation();
   const folio = FOLIO[pathname] ?? (pathname.startsWith("/players/") ? 7 : null);
 

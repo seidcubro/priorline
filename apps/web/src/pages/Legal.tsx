@@ -4,7 +4,9 @@
  * These are written to be read, in the same voice as the rest of the site,
  * and they describe what the site actually does. The privacy page in
  * particular is a description of the code and the server config as they stand:
- * no accounts, no cookies, no analytics, one access log. If any of that
+ * no accounts, no cookies, nothing kept in the browser, one access log, and
+ * a count of visits that cannot be traced to a person (lib/visits.ts and the
+ * API's routes/visits.py). If any of that
  * changes, this file changes in the same commit.
  *
  * I am not a lawyer and these pages have not been reviewed by one. They are an
@@ -15,7 +17,7 @@ import { Link } from "react-router-dom";
 
 /** The date these four pages were last changed. One date, because they are
  *  edited together. */
-const UPDATED = "9 November 2026";
+const UPDATED = "29 November 2026";
 
 const CONTACT = (import.meta.env.VITE_CONTACT_EMAIL as string | undefined)?.trim();
 
@@ -147,7 +149,9 @@ export function Privacy() {
       <p>
         The short version: this site does not know who you are and is not
         trying to find out. There are no accounts, no cookies, no advertising,
-        and no analytics or tracking scripts of any kind.
+        and no outside analytics or tracking scripts. It counts visits itself,
+        in a way that cannot be traced back to you, and how that works is set
+        out below.
       </p>
 
       <h2>What is not collected</h2>
@@ -155,8 +159,10 @@ export function Privacy() {
         <li>No name, email address, or login. There is nothing to sign up for.</li>
         <li>No cookies, and nothing saved in your browser&rsquo;s storage.</li>
         <li>
-          No analytics, advertising pixels, fingerprinting, or third-party
-          trackers. Fonts are served from this site, not from a font network.
+          No advertising pixels, no third-party analytics or trackers, and
+          no identifier that follows you from one week to the next or from
+          this site to any other. Fonts are served from this site, not from a
+          font network.
         </li>
         <li>No payment details. Nothing is sold.</li>
         <li>Nothing is sold, rented, or shared with anyone for marketing.</li>
@@ -176,6 +182,20 @@ export function Privacy() {
           diagnose faults and abuse. It rotates by size, and old files are
           deleted automatically as new ones are written. It is never combined
           with anything else or used to build a profile.
+        </li>
+        <li>
+          <b>Counting visits.</b> So that I can tell whether anyone reads
+          this, each page tells my own server which page it is, the site you
+          arrived from, any campaign tag on the link you followed, roughly how
+          wide your screen is, and how long the page was open. To count
+          people rather than page loads, the server turns your IP address and
+          browser description into a short code using a random key, and
+          stores the code. The address and the description themselves are not
+          stored with it. The key is replaced every week and the old one is
+          deleted, after which nobody, including me, can connect that
+          week&rsquo;s codes to an address, to a person, or to any other week.
+          Nothing is saved in your browser to do this. The counts are kept for
+          about 400 days and are never shared or sold.
         </li>
         <li>
           <b>Rate limiting.</b> To stop one visitor from overloading the
@@ -209,9 +229,15 @@ export function Privacy() {
         ask what is held about you and to have it deleted. The only thing held
         here that could relate to you is an IP address in a rotating server
         log, which I cannot tie to a person. If you still want to ask about
-        it, I will answer. Your browser&rsquo;s Do Not Track and Global
-        Privacy Control signals need no special handling here, because there
-        is no tracking or sale of data for them to switch off.
+        it, I will answer. The visit counts hold a code that I cannot turn
+        back into an address once its week has ended.
+      </p>
+      <p>
+        If your browser sends a Global Privacy Control or Do Not Track
+        signal, your visits are not counted at all. The page sends nothing,
+        and the server would discard it if it did. Turning either signal on
+        in your browser settings is the way to opt out, and it needs nothing
+        from me.
       </p>
 
       <h2>Children</h2>
@@ -223,9 +249,10 @@ export function Privacy() {
 
       <h2>Changes</h2>
       <p>
-        If the site ever adds accounts, analytics, or anything else that
-        touches personal data, this page will be rewritten before that ships,
-        and the date at the top will change.
+        On 29 November 2026 the site began counting visits as described
+        above. Before that it counted nothing. If it ever adds accounts, or
+        anything else that touches personal data, this page will be rewritten
+        before that ships, and the date at the top will change.
       </p>
 
       <Contact about="privacy" />

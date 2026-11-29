@@ -88,7 +88,7 @@ export const PAGES: Record<string, PageMeta> = {
   "/privacy": {
     title: "Privacy | PriorLine",
     description:
-      "No accounts, no cookies, no analytics, no trackers. What the servers "
+      "No accounts, no cookies, no outside trackers. What the servers "
       + "behind PriorLine do and do not record.",
   },
   "/responsible-gambling": {

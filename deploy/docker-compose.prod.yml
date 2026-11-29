@@ -65,6 +65,10 @@ services:
       # Without this every write endpoint answers 503. That is the correct
       # default for a box on the public internet.
       ADMIN_TOKEN: ${ADMIN_TOKEN:?set ADMIN_TOKEN}
+      # Reads the visit counts and nothing else, so the machine that reads
+      # them never holds the token that can spend money. Unset, the admin
+      # token still reads them.
+      VISITS_TOKEN: ${VISITS_TOKEN:-}
       WEB_ORIGINS: ${WEB_ORIGINS:?set WEB_ORIGINS to the Vercel origin}
       WEB_ORIGIN_REGEX: ${WEB_ORIGIN_REGEX:-}
       # Caddy terminates the connection, so the client address arrives in

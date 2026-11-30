@@ -159,7 +159,7 @@ DEFAULT_CONFIG = {
         "on": True,
         "daily_model": "claude-haiku-5-5",
         "weekly_model": "claude-opus-5-5",
-        "weekly_searches": 8,
+        "weekly_searches": 5,
         "max_spend_per_day": 1.00,
         "max_spend_per_month": 8.00,
     },

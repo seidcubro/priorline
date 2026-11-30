@@ -22,7 +22,7 @@ Nothing below is marked live until it has been deployed and seen.
 | A1 | The public visit counter read a whole request into memory before checking its size | A stated length over 2,000 bytes is refused unread; a body with no stated length is read in pieces and dropped as it passes the limit; the proxy refuses anything over 5 MB | `routes/visits.py` `small_body`, `deploy/Caddyfile` | `test_limits.py`: three body tests | Tested |
 | A2 | The marketing routes pointed the whole process's output at a buffer; two requests at once could lose it for good | The functions return their text; the capture is gone | `routes/marketing.py`, `health_text`, `unmatched_text`, `link`, `report(quiet)`, `dashboard(quiet)` | `test_marketing_routes_leave_the_process_output_alone` | Tested |
 | A3 | Two askers could be handed the same video | Taking a job happens inside one write lock and only succeeds if the row was still waiting | `marketing_produce.take` | ten threads, three jobs, each to one | Tested |
-| A4 | The weekly reading checked its budget once and could then spend several times it | Money is set aside before every turn; a turn that does not fit is not made; three turns at most; a smaller reply limit | `marketing_research.reserve`, `settle`, `weekly` | limit holds across turns; six threads for one dollar | Tested |
+| A4 | The weekly reading checked its budget once and could then spend several times it | Money is set aside before every turn; a turn that does not fit is not made; three turns at most; a smaller reply limit | `marketing_research.reserve`, `settle`, `weekly` | limit holds across turns; six threads for one dollar | Tested, and found short on the server: see S2 below |
 | A5 | A video that failed its check reported no voice cost | Characters are counted from the scripts written since the job began, pass or fail; the usual figure when it died before writing one | `marketing_produce.spoken`, `work` | failed and hung jobs report characters | Tested |
 | R1 | The weekly reading spent $0.20, kept nothing and counted as done | Every run is written down; a reply with no list is not counted as done, is tried once more, then left for the week | `weekly`, `keep_log` | no-list reply: skipped, retried, stopped | Tested. Why the first run came back empty is still unknown: its reply was not kept |
 | R6 | Running `collect` by hand rendered videos | Only the scheduled task or `work` renders | `marketing_intel.sync` | a manual run starts nothing, the quiet run does | Tested |
@@ -114,6 +114,25 @@ It is a fault and it is not fixed. Two things follow from it:
 - It will try once more. Until the reply allowance is fixed, that second try
   would most likely spend the same again for nothing.
 
+### What its log said, and what was done
+
+One turn. Eight searches, 78 pages, 147,498 tokens read, 8,715 written
+against a reply limit of 6,000. It was ten findings into its list when the
+room ran out, so the list never closed and nothing was read from it. Two
+faults, both mine:
+
+| # | What was wrong | What was done | Test | Proven |
+|---|---|---|---|---|
+| S1 | A list cut off part way was treated as no list, so a paid reply was thrown away | Finished findings are read out of a cut-off list; the reply limit is 10,000; the model is asked for three to six findings and short fields; `marketing_research.py again <log>` reads a kept reply again for nothing | a reply cut inside its second finding keeps the first; a kept log read again spends nothing | Tested |
+| S2 | The $0.68 set aside for a turn was a guess. The turn cost $0.84, and with the $0.20 of the first run the day ended at $1.04 against a limit of $1.00 | What is set aside now follows what was measured, with a margin: 28,000 tokens a search and half as much again as the reply limit, $0.95 at five searches. Searches a week are five, not eight. A turn that still goes over says so in its result and its log | a turn that reads three times the allowance reports it; one turn at the shipped settings fits under the day's limit | Tested |
+
+S2 is a smaller fault made honest, not a fault removed. Nothing I can send
+caps what a search turn reads, so the day's limit can still be passed by
+the amount one turn overruns its allowance. A4 is corrected to say that.
+
+The voice ledger shows $0.10 for the one video made, which is the estimate
+at $0.30 a thousand characters, not ElevenLabs' bill.
+
 ### What the replay showed
 
 | Elite tier | Picks | Hit | Needed | Hit less needed |
@@ -131,7 +150,7 @@ still holds zero. Nothing on the site was changed.
 
 1. The hourly timer firing on its own on the new code. It last fired eight
    minutes before the deploy.
-2. The ledger line for the voiced video.
+2. The paid reply of 30 November read again with `again`, and what it keeps.
 3. The hourly job skipping, not failing, with the API container stopped (A11).
 4. A backup from Drive opening and counting the same as the server.
 5. A weekly reading that ends with a list.

@@ -349,7 +349,7 @@ off. They live in `config.json` beside the record on the server.
 | `production.experiment_share` | 0.5 | how much of a day may try a version that is not today's way |
 | `research.on` | true | |
 | `research.daily_model`, `research.weekly_model` | haiku, opus | |
-| `research.weekly_searches` | 8 | |
+| `research.weekly_searches` | 5 | One turn has to fit under the day's limit: about $0.95 is set aside at 5 |
 | `research.max_spend_per_day`, `..._per_month` | 1.00, 8.00 | |
 
 ## The record is the server's

@@ -49,8 +49,13 @@ KEYS = ["game_date", "player_name", "market_code", "line"]
 
 
 def extra(eng):
-    """Side, published chance and position for each graded pick. Tried with
-    the position first; a schema without it still gives the other two."""
+    """Side, published chance and position for each graded pick.
+
+    Returns the rows and whether the position could be read. The graded
+    record keeps the player by his league id, which the players table holds
+    as external_id. If that join fails the caller is told, and says so in
+    place of a number: a query that did not run is not the same as a rule
+    that found nothing."""
     base = """
         SELECT r.game_date, r.player_name, r.market_code, r.line,
                r.recommended_side AS side, r.win_prob AS chance{pos}
@@ -60,12 +65,14 @@ def extra(eng):
     """
     try:
         x = pd.read_sql(text(base.format(
-            pos=", p.position", join=" LEFT JOIN players p ON p.id = r.player_id")), eng)
+            pos=", p.position",
+            join=" LEFT JOIN players p ON p.external_id = r.player_id")), eng)
+        known = bool(x["position"].notna().any())
     except Exception as err:   # noqa: BLE001
-        print(f"  position not readable ({type(err).__name__}); rule 1 is left out")
+        print(f"  position not readable: {type(err).__name__}: {str(err)[:200]}")
         x = pd.read_sql(text(base.format(pos="", join="")), eng)
-        x["position"] = None
-    return x.drop_duplicates(subset=KEYS)
+        x["position"], known = None, False
+    return x.drop_duplicates(subset=KEYS), known
 
 
 def line(label, s):
@@ -81,7 +88,8 @@ def line(label, s):
 def main():
     eng = create_engine(bp.DATABASE_URL, future=True)
     d = R.load(eng)
-    d = d.merge(extra(eng), on=KEYS, how="left")
+    more, positions = extra(eng)
+    d = d.merge(more, on=KEYS, how="left")
     live = d[(d["source"] == "live") & (d["week"] > 0)].copy()
     back = d[d["source"] == "backtest"]
     weeks = sorted(live["week"].unique())
@@ -109,17 +117,23 @@ def main():
 
     print()
     print(f"  {'elite tier':<46}{'picks':>6}{'hit':>8}{'needed':>9}   hit - needed")
+    not_run = f"  {'':<46}   NOT MEASURED: positions could not be read"
     print(line("as the replay has it (must match the site)", live[base]))
-    print(line("  + quarterback rushing unders", live[base | rule1]))
+    print(line("  + quarterback rushing unders", live[base | rule1]) if positions
+          else not_run.replace(" " * 46, f"{'  + quarterback rushing unders':<46}", 1))
     print(line("  + passing touchdowns at 60% or better", live[base | rule2]))
-    print(line("  + both", live[base | rule1 | rule2]))
+    print(line("  + both", live[base | rule1 | rule2]) if positions
+          else not_run.replace(" " * 46, f"{'  + both':<46}", 1))
     print()
     print("  the picks each rule would add, on their own:")
-    print(line("quarterback rushing unders, not already elite", live[rule1 & ~base]))
+    print(line("quarterback rushing unders, not already elite", live[rule1 & ~base])
+          if positions else "  quarterback rushing unders: NOT MEASURED")
     print(line("passing touchdowns at 60%+, not already elite", live[rule2 & ~base]))
     print()
-    for name, mask in (("quarterback rushing unders", rule1 & ~base),
-                       ("passing touchdowns at 60%+", rule2 & ~base)):
+    rules = [("passing touchdowns at 60%+", rule2 & ~base)]
+    if positions:
+        rules.insert(0, ("quarterback rushing unders", rule1 & ~base))
+    for name, mask in rules:
         by = live[mask].groupby("week")["hit"].agg(["count", "mean"])
         print(f"  {name} by week: " + (", ".join(
             f"wk{int(w)} {int(r['count'])} at {r['mean']:.0%}" for w, r in by.iterrows())

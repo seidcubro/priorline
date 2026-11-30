@@ -123,7 +123,7 @@ faults, both mine:
 
 | # | What was wrong | What was done | Test | Proven |
 |---|---|---|---|---|
-| S1 | A list cut off part way was treated as no list, so a paid reply was thrown away | Finished findings are read out of a cut-off list; the reply limit is 10,000; the model is asked for three to six findings and short fields; `marketing_research.py again <log>` reads a kept reply again for nothing | a reply cut inside its second finding keeps the first; a kept log read again spends nothing | Tested |
+| S1 | A list cut off part way was treated as no list, so a paid reply was thrown away | Finished findings are read out of a cut-off list; the reply limit is 10,000; the model is asked for three to six findings and short fields; `marketing_research.py again <log>` reads a kept reply again for nothing | a reply cut inside its second finding keeps the first; a kept log read again spends nothing | Live: the paid reply of 30 November read again gave 4 findings checked against their pages and 3 kept as unproven, for nothing |
 | S2 | The $0.68 set aside for a turn was a guess. The turn cost $0.84, and with the $0.20 of the first run the day ended at $1.04 against a limit of $1.00 | What is set aside now follows what was measured, with a margin: 28,000 tokens a search and half as much again as the reply limit, $0.95 at five searches. Searches a week are five, not eight. A turn that still goes over says so in its result and its log | a turn that reads three times the allowance reports it; one turn at the shipped settings fits under the day's limit | Tested |
 
 S2 is a smaller fault made honest, not a fault removed. Nothing I can send
@@ -150,7 +150,7 @@ still holds zero. Nothing on the site was changed.
 
 1. The hourly timer firing on its own on the new code. It last fired eight
    minutes before the deploy.
-2. The paid reply of 30 November read again with `again`, and what it keeps.
+2. Done: see S1.
 3. The hourly job skipping, not failing, with the API container stopped (A11).
 4. A backup from Drive opening and counting the same as the server.
 5. A weekly reading that ends with a list.

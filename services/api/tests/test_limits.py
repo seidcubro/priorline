@@ -6,20 +6,12 @@ None of these tests reaches a database or the network.
 """
 
 import asyncio
-import os
 import sys
-import tempfile
 import threading
-from pathlib import Path
 
 import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
-
-HOME = tempfile.mkdtemp()
-os.environ["PRIORLINE_MARKETING"] = HOME
-os.environ["MARKETING_TOKEN"] = "test-key"
-os.environ["MARKETING_SCRIPTS"] = str(Path(__file__).resolve().parents[3] / "scripts")
 
 from app.routes import marketing, odds, visits  # noqa: E402
 

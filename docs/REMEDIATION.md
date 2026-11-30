@@ -79,11 +79,45 @@ Nothing below is marked live until it has been deployed and seen.
 - **The short-line rule cannot be replayed.** Which linemen were out was not
   stored for earlier weeks.
 
-## Not yet looked at
+## The rest of the repository, one pass at a time
 
-The two reviews did not read the training pipeline, the ingestion job,
-`routes/jobs.py`, most of the web app, `scheduled_update.sh` or the lab
-scripts. Each is its own pass. None has been started.
+### Pass 1: `routes/jobs.py`, read whole on 30 November 2026
+
+This is the feature builder, the label job and the status override. Load
+assumed: me, and one scheduled job at a time. Every table it joins is keyed
+on what it is joined by, so no game is counted twice in a window, and the
+write endpoints all sit behind the admin key, which fails closed.
+
+| # | What was wrong | What was done | Test | Proven |
+|---|---|---|---|---|
+| J1 | Marking a player out picked one silently when two players had exactly the same name. The check only refused partial names | Two exact matches are refused with both listed; `team=` narrows it | `test_jobs.py`: same name refused, one exact taken, none is 404 | Tested |
+| J2 | The label job rewrote every labelled row of a market, all seasons, on every run, to the value it already had | Only rows whose label would change are written | None: it is one line of SQL and needs a database to test | Exists |
+| J3 | Nothing in the file had a test | The three parts that need no database have one: who a name means, which games count for a window, and the serving row | `test_jobs.py` | Tested |
+
+Found and left alone, with the reason:
+
+- **The builder is one function of 1,480 lines that reads, computes and
+  writes.** The window rules (season only, the snap floor, a starter
+  borrowing his team's games) cannot be tested without a database because
+  they are in the middle of it. Pulling them out is right and I will not do
+  it blind: it has to be done against a restored database, with the feature
+  table compared before and after, row for row.
+- **About sixty lines compute or select things nothing reads**: the
+  receiving-defence lists near the end of the receiving block, and the joins
+  to `team_defense_rec` and `team_defense_rec_rolling` behind them. One of
+  them is an all-time average that includes games after the one being
+  predicted, so it must never be wired in. Removing them changes no feature.
+  Same condition as above.
+- **One insert per row.** Slow, not wrong.
+- **"Today" is the server's day, which is UTC.** During a Sunday or Monday
+  night game the builder already thinks it is tomorrow and stops writing
+  that game's serving row. The row from the last build is still there, so
+  nothing is lost.
+
+### Not yet looked at
+
+The training pipeline, the ingestion job, the rest of the routes, the web
+app, `scheduled_update.sh` and the lab scripts. Each is its own pass.
 
 ## Seen on the server, 30 November 2026
 

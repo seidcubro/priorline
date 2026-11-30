@@ -244,7 +244,8 @@ curl -s -X POST -H "X-Admin-Token: $ADMIN_TOKEN" \
   "http://localhost:8000/api/v1/jobs/player_status?player=Puka%20Nacua&status=Out&hours=24"
 ```
 
-`status=Active` undoes one. `GET /api/v1/jobs/player_status` lists what is in
+When two players have exactly the same name it refuses and lists them; add
+`&team=BUF` to say which. `status=Active` undoes one. `GET /api/v1/jobs/player_status` lists what is in
 force. The board picks it up on the next rebuild, within the hour, or
 immediately with `systemctl start priorline@board.service`.
 

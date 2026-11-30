@@ -1956,9 +1956,28 @@ def build_features(
     }
 
 
+def _pick_player(rows, player):
+    """The one player a name means, or a refusal that lists who it could be.
+
+    Two men with exactly the same name are as ambiguous as two who share part
+    of one, and used to be settled by whichever row came back first."""
+    if not rows:
+        raise HTTPException(status_code=404, detail=f"no player matching {player!r}")
+    exact = [r for r in rows if r["name"].lower() == player.strip().lower()]
+    if len(exact) == 1 or len(rows) == 1:
+        return (exact or rows)[0]
+    raise HTTPException(
+        status_code=409,
+        detail={"error": ("several players have exactly that name; add team=, e.g. team=BUF"
+                          if exact else "several players match; use a fuller name"),
+                "matches": [f"{r['name']} ({r['position']}, {r['team']})"
+                            for r in (exact or rows)]})
+
+
 @router.post("/jobs/player_status", dependencies=[Depends(require_admin)])
 def set_player_status(
     player: str = Query(..., description="Player name, or part of one"),
+    team: str | None = Query(None, description="Team, when two players share the name"),
     status: str = Query("Out", description="Out, Doubtful, Questionable or Active"),
     hours: int = Query(48, ge=1, le=336, description="How long it holds"),
     note: str | None = Query(None),
@@ -1993,23 +2012,15 @@ def set_player_status(
             FROM players
             WHERE external_id IS NOT NULL
               AND name ILIKE :q
+              AND (CAST(:team AS text) IS NULL OR upper(team) = upper(CAST(:team AS text)))
             ORDER BY (lower(name) = lower(:exact)) DESC, name
             LIMIT 10
             """
         ),
-        {"q": f"%{player.strip()}%", "exact": player.strip()},
+        {"q": f"%{player.strip()}%", "exact": player.strip(),
+         "team": (team or "").strip() or None},
     ).mappings().all()
-
-    if not rows:
-        raise HTTPException(status_code=404, detail=f"no player matching {player!r}")
-    exact = [r for r in rows if r["name"].lower() == player.strip().lower()]
-    if len(rows) > 1 and not exact:
-        raise HTTPException(
-            status_code=409,
-            detail={"error": "several players match; use a fuller name",
-                    "matches": [f"{r['name']} ({r['position']}, {r['team']})"
-                                for r in rows]})
-    target = (exact or rows)[0]
+    target = _pick_player(rows, player)
 
     db.execute(
         text(
@@ -2095,6 +2106,10 @@ def attach_labels(
           AND pmf.as_of_game_date = pgs.game_date
           AND pmf.opponent = pgs.opponent
           AND pmf.market_id = :market_id
+          -- Only rows whose label would change. Without this every run rewrote
+          -- every labelled row of the market, all seasons of it, to the value it
+          -- already had.
+          AND pmf.label_actual IS DISTINCT FROM pgs.{stat_field}::float8
     """
 
     res = db.execute(text(sql), {"market_id": m["id"]})

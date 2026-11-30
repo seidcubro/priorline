@@ -85,13 +85,53 @@ The two reviews did not read the training pipeline, the ingestion job,
 `routes/jobs.py`, most of the web app, `scheduled_update.sh` or the lab
 scripts. Each is its own pass. None has been started.
 
-## What has to be seen on the server before any of this is called done
+## Seen on the server, 30 November 2026
 
-1. The API restarts and the hourly timer fires on its own.
-2. A request of ten megabytes to `/api/v1/visits` is refused by the proxy.
-3. `stop` set to true stops the queue and the reading, and set to false
-   starts them.
-4. One weekly reading, with the day's limit set for it, writes its log.
-5. One voiced video goes from the queue to the outbox, and the ledger shows
-   what it cost.
-6. A backup from Drive opens and counts the same as the server.
+Deployed as `b328235` at 03:28 UTC. What I ran and what came back:
+
+| Check | Result | Covers |
+|---|---|---|
+| CI on the push | Green, 59 seconds | A12 |
+| API image rebuilt with the pinned SDK, container healthy | Yes | R11 |
+| Ten megabytes posted to `/api/v1/visits` | `413` from the proxy | A1, the proxy half. The in-app limit is still only tested |
+| Hourly job with `stop` on | All eleven steps ok; `angles`, `reading` and `queue` each said `off` | stop switch, A16 |
+| `stop` set to false from my machine | The worker was handed one job | stop switch |
+| `push --all` | 26 videos, 21 findings, 3 ties sent; counts agree. The server has more readings and account rows because it collects its own | A6, A15 |
+| One voiced video through the queue | Made in 30 seconds and in the outbox | R2. The ledger line for it has not been looked at yet |
+| Replay script | The quarterback rule was measured this time | R9 |
+| One weekly reading | Wrote its log, said why it kept nothing, spent $0.84 | R1, A4 in part |
+
+### What the weekly reading showed
+
+It stopped on `max_tokens`: the model used its whole reply allowance before
+it reached the list. That is very likely what happened to the first run too.
+It is a fault and it is not fixed. Two things follow from it:
+
+- The run cost $0.84. The amount set aside for one turn is $0.68, so either
+  it took two turns or one turn read more than the 120,000 tokens I assumed.
+  If it was one turn, the amount set aside is a guess and not a ceiling, and
+  A4 is not as closed as the test says. The log settles which.
+- It will try once more. Until the reply allowance is fixed, that second try
+  would most likely spend the same again for nothing.
+
+### What the replay showed
+
+| Elite tier | Picks | Hit | Needed | Hit less needed |
+|---|---|---|---|---|
+| As the site has it | 370 | 58.1% | 59.1% | -1.0 [-6.4, +3.6] |
+| With quarterback rushing unders | 413 | 58.8% | 58.4% | +0.4 [-4.5, +5.0] |
+| With passing touchdowns at 60% | 452 | 59.5% | 60.1% | -0.6 [-5.5, +4.1] |
+| With both | 495 | 60.0% | 59.4% | +0.6 [-4.0, +4.8] |
+
+The 43 quarterback unders the rule adds went 65.1% against 52.4% needed,
++12.7 [+0.6, +26.7]. Forty-three picks. Every interval on the tier itself
+still holds zero. Nothing on the site was changed.
+
+## Still to be seen on the server
+
+1. The hourly timer firing on its own on the new code. It last fired eight
+   minutes before the deploy.
+2. The ledger line for the voiced video.
+3. The hourly job skipping, not failing, with the API container stopped (A11).
+4. A backup from Drive opening and counting the same as the server.
+5. A weekly reading that ends with a list.

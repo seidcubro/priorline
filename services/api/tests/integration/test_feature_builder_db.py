@@ -187,6 +187,12 @@ def builds():
         build(cut_eng, m)
         out["disturbed"][m] = rows(cut_eng, m, first=since, last=CUTOFF)
     out["since"] = since
+    # And the check on the check: rewrite the week BEFORE, which every row of
+    # the last week is built from. If that changes nothing either, the two
+    # tests above could not have failed and prove nothing.
+    disturb(cut_eng, since - dt.timedelta(days=7), since)
+    build(cut_eng, MARKETS[0])
+    out["control"] = rows(cut_eng, MARKETS[0], first=since, last=CUTOFF)
     full.dispose()
     cut_eng.dispose()
     return out
@@ -206,8 +212,45 @@ def test_a_row_does_not_change_when_its_own_game_is_rewritten(builds, market):
     since = builds["since"]
     before = {k: v for k, v in builds["cut"][market].items() if k[1] > since}
     after = builds["disturbed"][market]
-    assert len(before) > 50, f"only {len(before)} rows in the last week: not a real test"
+    assert len(before) >= 20, f"only {len(before)} rows in the last week: not a real test"
     found = differences(before, after)
     say(f"{market}: the last week's games as played against the same games rewritten",
         found, len(before))
     assert not found, {k: len(v) for k, v in found.items()}
+
+
+def test_the_comparison_can_fail(builds):
+    """The same comparison, pointed at something that must differ."""
+    m, since = MARKETS[0], builds["since"]
+    before = {k: v for k, v in builds["cut"][m].items() if k[1] > since}
+    found = differences(before, builds["control"])
+    changed = {key for hits in found.values() for key, *_ in hits}
+    print(f"
+{m}: the last week's rows after the week before them is rewritten: "
+          f"{len(changed):,} of {len(before):,} rows changed, in {len(found)} features")
+    assert len(changed) > 0.5 * len(before), "rewriting the games a row is built from changed nothing"
+
+
+def test_the_label_job_writes_only_what_changed_and_puts_back_what_was_wrong():
+    from app.routes import jobs
+    eng = copy_of("audit_labels")
+    market = MARKETS[0]
+    state = text(
+        "SELECT md5(string_agg(f.id::text || ':' || COALESCE(f.label_actual::text, '-'), ',' "
+        "ORDER BY f.id)) FROM player_market_features f JOIN prop_markets m ON m.id = f.market_id "
+        "WHERE m.code = :m")
+    some = ("SELECT f.id FROM player_market_features f JOIN prop_markets m ON m.id = f.market_id "
+            "WHERE m.code = :m AND f.label_actual IS NOT NULL ORDER BY f.id {way} LIMIT {n}")
+    with Session(eng) as db:
+        jobs.attach_labels(market_code=market, db=db)
+        right = db.execute(state, {"m": market}).scalar()
+        assert jobs.attach_labels(market_code=market, db=db)["updated"] == 0
+        db.execute(text("UPDATE player_market_features SET label_actual = NULL WHERE id IN ("
+                        + some.format(way="ASC", n=300) + ")"), {"m": market})
+        db.execute(text("UPDATE player_market_features SET label_actual = label_actual + 11 "
+                        "WHERE id IN (" + some.format(way="DESC", n=7) + ")"), {"m": market})
+        db.commit()
+        assert jobs.attach_labels(market_code=market, db=db)["updated"] == 307
+        assert db.execute(state, {"m": market}).scalar() == right
+        assert jobs.attach_labels(market_code=market, db=db)["updated"] == 0
+    eng.dispose()

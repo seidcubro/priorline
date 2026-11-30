@@ -114,10 +114,125 @@ Found and left alone, with the reason:
   that game's serving row. The row from the last build is still there, so
   nothing is lost.
 
+### A database to test against
+
+The September dump restores into a throwaway Postgres container on my
+machine: 76,908 stat lines to 14 September 2026, 162,930 feature rows. The
+tests in `services/api/tests/integration` run the real feature builder and
+label job against copies of it, and never write to the copy they are given.
+They take several minutes and do not run in CI. How to stand it up is at the
+top of `test_feature_builder_db.py`.
+
+This is the fourth kind of proof, beside tested, rehearsed and live:
+**run against a real database**.
+
+### Pass 2: does a feature row know the future? Run on 30 November 2026
+
+Two questions, asked of the builder itself and not of my reading of it.
+
+**Does a row use anything that happened after its game?** Build the
+features; then delete everything after 10 November 2025 from a copy and build
+again. Every row for a game on or before that date has to come out the same.
+
+**Does a row use what happened in its own game?** In the cut copy, rewrite
+the box score, snap counts, expected-opportunity and play data of the last
+week's games and build a third time. The rows for those games must not move.
+
+| Market | Rows, future removed | Result | Rows, own game rewritten | Result |
+|---|---|---|---|---|
+| rec_yds | 15,595 | identical | 246 | identical |
+| rush_att | 13,703 | identical | 210 | identical |
+| pass_yds | 1,907 | identical | 29 | identical |
+| any_td | 17,502 | identical | 275 | identical |
+| pass_td | 1,907 | identical | 29 | identical |
+| recs | 15,595 | identical | 246 | identical |
+
+And the check on the check: rewriting the week BEFORE the last one, which
+those rows are built from, changed 27 of 29 of them across 56 features. So
+the comparison can fail, and did not.
+
+What this proves: the builder, at lookback 8, takes nothing from after a
+game or from the game itself, in the markets above.
+
+What it does not prove, and I have not checked:
+
+- **That what is in the tables was known before kickoff.** The spread and
+  total for a played game are the closing ones. The injury row is the final
+  report. The depth chart is that week's. Each is a pre-game fact, but the
+  board is built days earlier with whatever those were at the time, so the
+  model is fitted on slightly later information than it is served.
+- **The step that refreshes a row when the board is built**
+  (`apply_current_context`). It is in `build_prop_edges.py`, not here.
+- **The models, calibrators and tier cuts.** Whether any of those were fitted
+  on games they are then scored on is a separate question and is the next
+  pass.
+
+Other things run against the database:
+
+| # | What | Result | Proven |
+|---|---|---|---|
+| J2 | The label job, run twice, then with 300 labels blanked and 7 made wrong | Wrote 0, then exactly 307, labels back to what they were, then 0 | Run against a real database |
+| J1 | Whether two players really share a name | They do: Lamar Jackson, Josh Allen, Justin Jefferson, DeVonta Smith and nine more priced players each share a name with another player in `players`. Marking any of them out could have marked the other | Run against a real database |
+| D1 | Two stat lines for one player and date; two players for one id; two graded picks for one player, game and market; a label with no stat line behind it | None of any | Run against a real database |
+| D2 | A graded pick matched to the same-named other player | None: on every one of 155 picks on a shared name, the other player had no stat line that weekend. The match is by name and nearest date, so this holds only while the other one is a defender | Run against a real database |
+
+### Pass 2: `train.py`, read whole
+
+| # | What was wrong | What was done | Test | Proven |
+|---|---|---|---|---|
+| T1 | The held-out split was cut by row count, so it usually fell in the middle of a game day: players from a game on the training side, their team-mates from the same game on the test side. The scores it reports were a little kind | Cut between two days | 20 rows over three days: no day on both sides. On rush_att the training side went from 12,382 rows to 12,377 and R2 from 0.7437 to 0.7438, so the effect on this market is nothing | Run against a real database |
+| T2 | A trial of the live model family with `ACTIVATE_MODEL=0` wrote over the live model's file and its recorded scores, while printing that the active model was unchanged. The file is named for the family and a family's settings come from the environment, so any such trial had the live file's name | A trial of the live family is written beside it as `..._trial` and the registry is not touched | A trial and then a normal run of `ridge_v2` on rush_att: the first left `trained_models` as it was, the second updated it | Run against a real database |
+
+Found and left alone:
+
+- **Two things `train.py` can add to a model that the board cannot
+  compute.** A `target_share` column it derives itself, and the
+  `__absent` columns from `MISSING_INDICATORS`. The board fills any feature
+  it does not have with zero, so a model trained with either would be served
+  a constant. Neither is live: no feature row has the `targets_mean` the
+  first needs (0 of 162,930), and the second is off by default. They are
+  traps, not faults. I have not removed them.
+- **The scores shown for a model are from the split its family and settings
+  were chosen on.** That makes them optimistic by an amount I have not
+  measured. It bears on the R2 beside a projection, not on the record.
+- **No test in CI covers training.** It needs a database. The integration
+  tests are where that belongs.
+
+### The record: which board does it grade?
+
+`grade_edges.py` takes one row per player, game and market out of every
+board built that week, ordered by best bet, then expected value, then id.
+Time is not in that order. So the record may hold the build where a pick
+looked best at any point in the week, and its price, side and tier then,
+and not what was on the board on game day. I do not know how often the two
+differ: the dump has twelve rows of board history.
+`lab/training/research_record_snapshot.py` measures it on the server,
+read-only. Until it is run this is a question, not a finding.
+
+### The quarterback rushing rule
+
+The 43 picks at 65.1% are the games the rule was chosen on. The rule went
+live on 27 November 2026, so every one of them is before it, the two lines
+it uses were picked looking at them, and other rules were tried and dropped
+along the way. That record flatters the rule by an amount nobody can
+measure and is not quoted anywhere.
+
+What counts is what it does from 27 November. `eval_rules.py` already graded
+it apart on every scheduled run, as a count and a rate. It now also gives the
+interval with weeks kept whole, units at the posted prices, how much of it is
+one or two quarterbacks, each market, and the first half against the second.
+Under 40 picks it gives the count and says nothing can be concluded. On the
+two seasons of reconstructed picks in the dump, 36% of them were Jalen Hurts
+or Lamar Jackson, so concentration is a real question for this rule.
+
+Not measured, and said so in its output: the closing line. Prices are read
+when a pick is posted and not again at kickoff.
+
 ### Not yet looked at
 
-The training pipeline, the ingestion job, the rest of the routes, the web
-app, `scheduled_update.sh` and the lab scripts. Each is its own pass.
+The calibrators and tier cuts, `build_prop_edges.py` (3,081 lines),
+`build_projections.py`, the quantile models, the ingestion job, the rest of
+the routes, the web app, `scheduled_update.sh` and the lab scripts.
 
 ## Seen on the server, 30 November 2026
 

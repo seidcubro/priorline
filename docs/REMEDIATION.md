@@ -167,6 +167,48 @@ the amount one turn overruns its allowance. A4 is corrected to say that.
 The voice ledger shows $0.10 for the one video made, which is the estimate
 at $0.30 a thousand characters, not ElevenLabs' bill.
 
+### The reading rebuilt as stages (S3)
+
+S2 could not be closed inside the old design: a model that searches for
+itself reads as much as the search hands it. So the weekly reading no longer
+lets a model search. `marketing_research.py`, all of the weekly section:
+
+| Stage | Who does it | What bounds it |
+|---|---|---|
+| Find pages | Code: eight public feeds, each checked to answer | A fixed list |
+| Fetch | Code | Ten pages a run, a megabyte each, public addresses only, redirects checked |
+| Drop repeats | Code: the same words under another address | |
+| Choose what to read | Code: a word score on the headline | Under 4, not fetched |
+| Cut to the part that matters | Code | 5,000 characters a page |
+| Read one page | Cheap model, one call a page, no tools | 900 tokens out |
+| Check quotations | Code, against the words as fetched | Not on the page: unproven, moves nothing |
+| Weigh | One call, sees only checked findings, may only choose among them | 20 findings in, 2,500 tokens out |
+| File | Code | |
+
+What is guaranteed and what is estimated, kept apart:
+
+- **Guaranteed here:** how many calls, how many bytes each is sent, the most
+  each may write. A token is at least a byte, so the most a call can cost is
+  worked out from those and set aside first. It is a ceiling.
+- **Estimated:** the price of a token, from a list in the file. If the list
+  is wrong the ledger is wrong in proportion.
+
+A whole week's ceiling at the shipped settings is about one cent, against
+$0.84 for the run it replaces. Every reply is kept whole in the record for a
+year. A run that stops part way is carried on by the next one: a fetched page
+is not fetched again and a read page is not paid for again.
+
+What it gives up: it reads what eight publishers put in their feeds. It does
+not go looking, so it will not find what a search would, and it sees nothing
+about what other accounts post. Most of the eight sell social media tools,
+and every finding from one says so.
+
+| Test | Proven |
+|---|---|
+| Three listed, one fetched, the repeat dropped, the off-subject one never fetched; the page's own instructions are not followed; a quotation not on the page is unproven; no call costs more than its ceiling even written to its limit; a second run pays for nothing; a failure at the last stage resumes there; no money, no call; local addresses refused | Tested |
+| The free stages against the real feeds, no model: 155 listed, 6 fetched in 8 seconds | Run on my machine |
+| One live run with a model | Not yet |
+
 ### What the replay showed
 
 | Elite tier | Picks | Hit | Needed | Hit less needed |

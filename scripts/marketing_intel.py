@@ -158,8 +158,8 @@ DEFAULT_CONFIG = {
     "research": {
         "on": True,
         "daily_model": "claude-haiku-5-5",
-        "weekly_model": "claude-opus-5-5",
-        "weekly_searches": 5,
+        "weekly_model": "claude-haiku-5-5",
+        "weekly_sources": 10,
         "max_spend_per_day": 1.00,
         "max_spend_per_month": 8.00,
     },
@@ -189,7 +189,7 @@ ALLOWED = {"production.formats": FORMATS,
            "research.daily_model": ("claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5"),
            "research.weekly_model": ("claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5")}
 RANGES = {"production.max_videos_per_day": (0, 20), "production.experiment_share": (0, 1),
-          "production.min_score": (0, 1), "research.weekly_searches": (0, 20),
+          "production.min_score": (0, 1), "research.weekly_sources": (0, 40),
           "production.max_spend_per_day": (0, 100), "production.max_spend_per_month": (0, 1000),
           "research.max_spend_per_day": (0, 100), "research.max_spend_per_month": (0, 1000),
           "production.voice_dollars_per_1000_chars": (0, 10)}

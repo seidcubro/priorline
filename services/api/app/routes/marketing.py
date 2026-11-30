@@ -16,9 +16,7 @@ cannot drift from the other.
 
 from __future__ import annotations
 
-import contextlib
 import hmac
-import io
 import os
 import sys
 
@@ -52,11 +50,10 @@ def code():
     return intel, strategy, content
 
 
-def quiet(fn, *a, **k):
-    out = io.StringIO()
-    with contextlib.redirect_stdout(out):
-        got = fn(*a, **k)
-    return got, out.getvalue()
+# Nothing here captures printed output. It did, by pointing the whole
+# process's output at a buffer for the length of a request, and two requests
+# at once could leave it pointing at a dead buffer for good. The marketing
+# functions these routes call return their text instead.
 
 
 @router.get("/plan")
@@ -82,10 +79,10 @@ async def link(request: Request, x_marketing_token: str | None = Header(default=
     intel, _, _ = code()
     b = await request.json()
     try:
-        _, said = quiet(intel.link, b["asset"], b["url"])
+        said = intel.link(str(b["asset"]), str(b["url"]))
     except SystemExit as err:
         raise HTTPException(status_code=404, detail=str(err)) from None
-    return {"ok": True, "said": said.strip()}
+    return {"ok": True, "said": said}
 
 
 @router.post("/findings")
@@ -163,8 +160,8 @@ async def queue_finish(request: Request,
 def state(x_marketing_token: str | None = Header(default=None)) -> dict:
     guard(x_marketing_token)
     intel, _, _ = code()
-    _, text = quiet(intel.health)
-    _, loose = quiet(intel.unmatched)
+    text = intel.health_text()
+    loose = intel.unmatched_text()
     con = intel.db()
     notes = intel.alerts(con, lambda *a: None)
     con.close()
@@ -175,8 +172,7 @@ def state(x_marketing_token: str | None = Header(default=None)) -> dict:
 def dashboard(x_marketing_token: str | None = Header(default=None)) -> str:
     guard(x_marketing_token)
     intel, strategy, _ = code()
-    path, _ = quiet(strategy.dashboard)
-    return path.read_text(encoding="utf-8")
+    return strategy.dashboard(quiet=True).read_text(encoding="utf-8")
 
 
 @router.get("/report", response_class=PlainTextResponse)
@@ -185,8 +181,7 @@ def report(x_marketing_token: str | None = Header(default=None)) -> str:
     intel, strategy, _ = code()
     done = sorted(p for p in intel.REPORTS.glob("20*.md"))
     if not done:
-        path, _ = quiet(strategy.report)
-        done = [path]
+        done = [strategy.report(quiet=True)]
     return done[-1].read_text(encoding="utf-8")
 
 
@@ -196,7 +191,7 @@ def content_plan(x_marketing_token: str | None = Header(default=None)) -> str:
     intel, _, content = code()
     done = sorted(intel.REPORTS.glob("plan-*.md"))
     if not done:
-        quiet(content.plan, content.db(), True)
+        content.plan(content.db(), quiet=True)
         done = sorted(intel.REPORTS.glob("plan-*.md"))
     return done[-1].read_text(encoding="utf-8") if done else "Nothing ranked yet.\n"
 
@@ -205,5 +200,5 @@ def content_plan(x_marketing_token: str | None = Header(default=None)) -> str:
 def backup(x_marketing_token: str | None = Header(default=None)) -> Response:
     guard(x_marketing_token)
     intel, _, _ = code()
-    path, _ = quiet(intel.backup, True)
-    return Response(content=path.read_bytes(), media_type="application/octet-stream")
+    return Response(content=intel.backup(quiet=True).read_bytes(),
+                    media_type="application/octet-stream")

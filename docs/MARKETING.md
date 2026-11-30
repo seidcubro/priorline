@@ -79,6 +79,9 @@ In this order, because each feeds the next:
 A piece that says it was skipped (no key, over budget, switched off) is not
 counted as done and is tried again the next hour.
 
+Once a day means once per day: the first run after 11:00 UTC, six in the
+morning Eastern. Once a week means once per week, from Monday.
+
 Two runs cannot overlap: the second leaves at once. A run stopped half way
 loses nothing, because a piece is only marked done when it is done. A piece
 that fails is written down and the ones after it still run. If Instagram has
@@ -264,17 +267,33 @@ on.
   counts, where the plan already looks, and shows up in a subject's reason as
   "this morning's read".
 - **Each week** `claude-opus-5-5` searches the public web against the standing
-  questions and reports findings. A finding is kept only if it cites a page
-  the search returned in that same run and fills in its evidence, its limits
-  and its confidence. The rest are dropped and counted.
+  questions and reports findings. A finding must cite a page the search
+  returned in that same run, fill in its evidence, limits and confidence, and
+  quote the page. The page is then fetched and has to contain the quotation.
+  If it does, the finding is kept. If the page cannot be read or does not say
+  it, the finding is kept as unproven and may not move anything. The rest are
+  dropped and counted.
+
+Every weekly run writes `reports/research-<date>-<time>.json`: how each turn
+ended, what it cost, the pages returned, the reply, and what happened to each
+finding. A reply with no list in it is not counted as done, is tried once
+more the next day, and is then left for the week.
 
 What it writes goes in the `external` drawer and stays there. A finding may
 say which format it bears on and which way; the plan then moves that format by
 two hundredths of a point at most, against a tenth for something measured on
 our own account. Reading can nudge. It cannot outvote the board.
 
-Every call is priced from the tokens it reports and written to the `spend`
-table. A call that would take the day or the month past its limit is not made.
+Money is set aside before each call, for the most that call could cost, inside
+one write lock, so two jobs cannot both be given the last dollar. Afterwards
+the amount set aside is replaced by what the call reported using. A call that
+fails keeps the whole amount against the budget, because whether it was
+billed cannot be known from here. The weekly reading sets money aside turn by
+turn and stops when a turn does not fit.
+
+What cannot be measured exactly: the price of a web search is an estimate of a
+cent, and the voice is priced from characters at a rate I set, not from the
+voice service's bill.
 The limits are `research.max_spend_per_day` and `research.max_spend_per_month`.
 
 Neither job has been run against the live API from here: the tests use a
@@ -335,10 +354,14 @@ off. They live in `config.json` beside the record on the server.
 
 ## The record is the server's
 
-`python scripts/marketing_intel.py push` sends everything my machine holds:
-videos, findings, which reel is which video, and the history (every post,
-every reading, the follower counts, the decisions). It prints the counts on
-both sides afterwards.
+`python scripts/marketing_intel.py push` sends what the server does not have
+yet: videos made since the last send, new findings, and readings taken since
+then, two hundred at a time. `push --all` sends everything, for the first time
+or to put the two back in step, and prints the counts on both sides.
+
+Running `collect` by hand only syncs. Rendering is started by the scheduled
+task, or by name with `python scripts/marketing_produce.py work`, and by
+nothing else.
 
 Nothing sent can overwrite what the server has. A reading, a post or a
 decision the server already holds is left exactly as it is. A video replaces

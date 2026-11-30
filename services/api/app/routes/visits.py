@@ -108,6 +108,32 @@ def source_of(referrer: str | None, tagged: str | None) -> str:
     return host[:60]
 
 
+MOST = 2000        # bytes. A count is a few hundred.
+
+
+async def small_body(request: Request) -> bytes | None:
+    """The body, if it is small. None if it is not.
+
+    This route is public and needs no key, so what it will read has to be
+    bounded before it is read. A stated length over the limit is refused at
+    once. A body with no stated length is read a piece at a time and dropped
+    the moment it passes the limit, so nobody can make this process hold more
+    than a couple of kilobytes by sending it something enormous."""
+    stated = request.headers.get("content-length")
+    if stated is not None:
+        try:
+            if int(stated) > MOST:
+                return None
+        except ValueError:
+            return None
+    got = b""
+    async for piece in request.stream():
+        got += piece
+        if len(got) > MOST:
+            return None
+    return got
+
+
 def clean(value, limit):
     return str(value)[:limit] if value not in (None, "") else None
 
@@ -123,8 +149,8 @@ async def visit(request: Request) -> Response:
     if not agent or BOTS.search(agent):
         return done
     try:
-        raw = await request.body()
-        if len(raw) > 2000:
+        raw = await small_body(request)
+        if raw is None:
             return done
         b = json.loads(raw)
         kind = b.get("kind", "view")

@@ -50,6 +50,20 @@ jobs:
           python-version: "3.11"
       - name: Byte-compile every module
         run: python -m compileall -q services jobs scripts
+      # The tests ran nowhere. A change could break a spending limit, the
+      # matching of a reel to its video or the visit counter and still go
+      # green, because green only meant the files parsed.
+      - name: Install what the API tests need
+        run: pip install -q -r services/api/requirements.txt pytest httpx
+      - name: API tests
+        working-directory: services/api
+        env:
+          DATABASE_URL: postgresql://ci:ci@localhost:5432/ci
+        run: python -m pytest -q tests
+      # Runs on a throwaway record with the network switched off, so it
+      # cannot spend anything or depend on any service being up.
+      - name: Marketing self-test
+        run: python scripts/marketing_intel.py selftest
 
   compose:
     name: Compose files

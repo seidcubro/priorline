@@ -31,17 +31,35 @@ DUE = {"collect": 0, "dashboard": 0, "queue": 0, "board": 20, "trends": 20, "ang
        "plan": 20, "learn": 20, "backup": 20, "reading": 24 * 6.5, "report": 24 * 6.5}
 
 
+DAY_STARTS = 11      # UTC: six in the morning, Eastern. A day's work belongs to that day.
+
+
+def workday(when=None):
+    """The date a moment belongs to, for work done once a day."""
+    return ((when or intel.now()) - dt.timedelta(hours=DAY_STARTS)).date()
+
+
 def due(con, name, everything):
+    """Whether a piece should run now.
+
+    Once a day means once per day, the first hour after the day starts. It
+    used to mean twenty hours since last time, which is six times in five
+    days, drifting earlier each day, and one paid reading more a week than
+    was meant. Once a week means once per week, from Monday.
+
+    A piece that only said it was skipped (no key, over budget, switched off)
+    has not been done, and is tried again next hour."""
     if everything or DUE[name] == 0:
         return True
-    # A piece that only said it was skipped (no key, over budget, switched
-    # off) has not been done, and is tried again next hour.
     last = con.execute("SELECT MAX(ended) m FROM jobs WHERE name = ? AND ok = 1 AND "
                        "COALESCE(note, '') NOT LIKE 'skipped%' AND COALESCE(note, '') != 'off'",
                        (name,)).fetchone()["m"]
     if not last:
         return True
-    return (intel.now() - dt.datetime.fromisoformat(last)).total_seconds() / 3600 >= DUE[name]
+    was, now = workday(dt.datetime.fromisoformat(last)), workday()
+    if DUE[name] >= 24 * 6:
+        return was.isocalendar()[:2] != now.isocalendar()[:2]
+    return was != now
 
 
 def lock():
@@ -86,17 +104,11 @@ def plan():
 
 
 def report():
-    import contextlib
-    import io
-    with contextlib.redirect_stdout(io.StringIO()):
-        return str(strategy.report().name)
+    return str(strategy.report(quiet=True).name)
 
 
 def dashboard():
-    import contextlib
-    import io
-    with contextlib.redirect_stdout(io.StringIO()):
-        return str(strategy.dashboard().name)
+    return str(strategy.dashboard(quiet=True).name)
 
 
 def backup():
@@ -136,6 +148,43 @@ def status():
             continue
         how = "ok    " if r["ok"] else "FAILED" if r["ended"] else "cut off"
         print(f"{name:<10} {how} {r['ended'] or 'started ' + r['started']}  {r['note'] or ''}")
+
+
+def selftest():
+    """Once a day is once a day, at the same hour, and a skipped piece is not done."""
+    at = lambda s: dt.datetime.fromisoformat(s)                     # noqa: E731
+    assert workday(at("2026-11-30T10:59:00")) == dt.date(2026, 11, 29)
+    assert workday(at("2026-11-30T11:00:00")) == dt.date(2026, 11, 30)
+    con = intel.db()
+    con.execute("DELETE FROM jobs")
+
+    def ran(name, when, note="", ok=1):
+        con.execute("INSERT INTO jobs (name, started, ended, ok, note) VALUES (?, ?, ?, ?, ?)",
+                    (name, when, when, ok, note))
+        con.commit()
+    now = intel.now()
+    start = now.replace(hour=DAY_STARTS, minute=30, second=0, microsecond=0)
+    if start > now:
+        start -= dt.timedelta(days=1)
+    assert due(con, "plan", False)
+    ran("plan", intel.stamp(start))
+    assert not due(con, "plan", False) and due(con, "plan", True)
+    con.execute("DELETE FROM jobs")
+    ran("plan", intel.stamp(start - dt.timedelta(days=1)))
+    assert due(con, "plan", False)
+    con.execute("DELETE FROM jobs")
+    ran("angles", intel.stamp(start), "skipped: no ANTHROPIC_API_KEY in the environment")
+    assert due(con, "angles", False)
+    ran("angles", intel.stamp(start), "off")
+    assert due(con, "angles", False)
+    ran("reading", intel.stamp(start), "2 finding(s) kept")
+    assert not due(con, "reading", False)
+    con.execute("DELETE FROM jobs")
+    ran("reading", intel.stamp(start - dt.timedelta(days=8)), "2 finding(s) kept")
+    assert due(con, "reading", False)
+    con.execute("DELETE FROM jobs")
+    con.commit()
+    con.close()
 
 
 def main():

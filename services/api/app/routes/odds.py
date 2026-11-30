@@ -64,11 +64,31 @@ def sync_odds_events(db: Session = Depends(get_db)):
             "credits_remaining": OddsApiClient.last_remaining}
 
 
+# The most games one call may pay for.
+#
+# This is billed per game per market, eight markets a game. A week is sixteen
+# games. Nothing stopped `days_ahead=300` from asking for every game left in
+# the season in one call, which is thousands of credits, and the only thing
+# between a typo and that was remembering not to make it. Twenty covers a full
+# week with room. A bigger pull has to say force=true, on purpose.
+MAX_EVENTS = int(os.getenv("ODDS_MAX_EVENTS", "20"))
+
+
+def refuse_if_too_many(count: int, force: bool = False) -> None:
+    if count > MAX_EVENTS and not force:
+        raise HTTPException(
+            status_code=400,
+            detail=(f"This would pay for {count} games, and the limit for one call is "
+                    f"{MAX_EVENTS}. Narrow days_ahead or hours_ahead, set limit, or pass "
+                    "force=true if a pull that size is meant."))
+
+
 @router.post("/odds/sync/player_props", dependencies=[Depends(require_admin)])
 def sync_odds_player_props(
     days_ahead: int = 8,
     hours_ahead: float | None = None,
     limit: int | None = None,
+    force: bool = False,
     db: Session = Depends(get_db),
 ):
     """Pull player props for events kicking off within the next `days_ahead` days.
@@ -115,6 +135,7 @@ def sync_odds_player_props(
 
     if limit is not None:
         rows = rows[:limit]
+    refuse_if_too_many(len(rows), force)
 
     if not rows:
         raise HTTPException(

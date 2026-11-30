@@ -31,6 +31,7 @@ import json
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import marketing_content as content
@@ -122,10 +123,17 @@ def fill(con=None):
 
 def take(con=None):
     """Hand the next video to whoever asks, and remember that it was taken.
-    One that was taken long ago and never finished is handed out again."""
+    One that was taken long ago and never finished is handed out again.
+
+    The whole of it happens inside one write lock, taken before anything is
+    read. Without that, two askers could both read the same video as next
+    before either marked it taken, and it would be rendered and paid for
+    twice."""
     con = con or db()
     if intel.config()["stop"] or not intel.config()["production"]["on"]:
         return None
+    con.commit()
+    con.execute("BEGIN IMMEDIATE")
     stale = intel.stamp(intel.now() - dt.timedelta(hours=CLAIM_HOURS))
     con.execute("UPDATE queue SET status = 'queued', note = 'taken and not finished; queued again' "
                 "WHERE status = 'claimed' AND claimed < ? AND tries < ?", (stale, TRIES))
@@ -139,12 +147,14 @@ def take(con=None):
             con.execute("UPDATE queue SET status = 'skipped', finished = ?, note = 'the game "
                         "started before it was made' WHERE id = ?", (intel.stamp(), r["id"]))
     row = con.execute("SELECT * FROM queue WHERE status = 'queued' ORDER BY id").fetchone()
+    won = 0
     if row:
-        con.execute("UPDATE queue SET status = 'claimed', claimed = ?, tries = tries + 1 "
-                    "WHERE id = ?", (intel.stamp(), row["id"]))
+        won = con.execute("UPDATE queue SET status = 'claimed', claimed = ?, tries = tries + 1 "
+                          "WHERE id = ? AND status = 'queued'",
+                          (intel.stamp(), row["id"])).rowcount
     con.commit()
     return ({"id": row["id"], "format": row["format"], "subject": row["subject"],
-             **json.loads(row["body"])} if row else None)
+             "tries": row["tries"] + 1, **json.loads(row["body"])} if row and won else None)
 
 
 def finish(qid, ok, note="", asset_id=None, chars=0, con=None):
@@ -196,8 +206,9 @@ def steps(job, cfg):
     arms = ",".join(f"{k}={v}" for k, v in (job.get("arms") or {}).items()
                     if k in ("hook", "reveal", "length", "caption", "cta"))
     video = [py, str(here / "build_video.py")]
+    q = f"q{job.get('id', 0)}"
     if fmt == "pick":
-        name = f"{day}-auto-{slug(job['player'])}"
+        name = f"{day}-auto-{q}-{slug(job['player'])}"
         home = job["game"].split(" at ")[-1]
         return posts / name, [
             [py, str(here / "build_posts.py"), "game", "--team", home, "--players",
@@ -205,14 +216,14 @@ def steps(job, cfg):
             video + [str(posts / name), "--player", job["player"]] + voice
             + (["--arms", arms] if arms else [])]
     if fmt in ("called", "miss"):
-        out = posts / f"{day}-auto-{fmt}"
+        out = posts / f"{day}-auto-{q}-{fmt}"
         flag = "--called" if fmt == "called" else "--missed"
         who = f"{job['player']}:{job['market']}" + (f":{job['player_id']}"
                                                       if job.get("player_id") else "")
         return out, [video + [str(out), flag, who, "--since",
                               content.game_day(job["kickoff"])] + voice]
     if fmt == "best":
-        name = f"{job['kickoff']}-auto-best"
+        name = f"{job['kickoff']}-auto-{q}-best"
         return posts / name, [
             [py, str(here / "build_posts.py"), "slate", "--date", job["kickoff"], "--to-hour",
              "24", "--name", name],
@@ -224,15 +235,27 @@ def steps(job, cfg):
             if picks and content.game_day(picks[0]["kickoff"]) == job["kickoff"]:
                 return f.parent, [video + [str(f.parent), "--receipt"] + voice]
         return None, []
-    out = posts / f"{day}-auto-{fmt}"
+    out = posts / f"{day}-auto-{q}-{fmt}"
     title = job.get("title") or (job["subject"] if job.get("text") else job["subject"][:40])
     return out, [video + [str(out), "--card", fmt, "--say", job.get("text") or job["subject"],
                           "--title", title] + voice]
 
 
-def check(folder, before):
-    """Is what came out fit to post. Returns the video and what is wrong with it."""
-    new = sorted(set(folder.glob("video-*.mp4")) - before, key=lambda p: p.stat().st_mtime)
+# Words the rules forbid. "lock" only as the betting word: a lock, the lock
+# of the week. On its own it is also a quarterback's surname.
+BANNED = re.compile(r"\b(?:an?|the|my|our|your|this|that|total|absolute) lock\b|"
+                    r"\block of the\b|\bguaranteed\b|\bcan't lose\b|\bfree money\b|"
+                    r"\bsure thing\b", re.I)
+
+
+def check(folder, started):
+    """Is what came out fit to post. Returns the video and what is wrong with it.
+
+    The video is the one written since the job began. It used to be the one
+    whose name was not there before, which a second try never has: it writes
+    the same name again."""
+    new = sorted((f for f in folder.glob("video-*.mp4") if f.stat().st_mtime >= started - 1),
+                 key=lambda f: f.stat().st_mtime) if folder.exists() else []
     if not new:
         return None, ["no video was written"]
     mp4, wrong = new[-1], []
@@ -249,68 +272,101 @@ def check(folder, before):
     script = said.read_text(encoding="utf-8") if said.exists() else ""
     if not script.strip():
         wrong.append("no script was kept beside it")
-    why = intel.unfit(script)
-    if why:
-        wrong.append(why)
-    if re.search(r"\b(lock|guaranteed|can't lose|free money)\b", script + text, re.I):
+    for words in (script, text):
+        why = intel.unfit(words)
+        if why and why not in wrong:
+            wrong.append(why)
+    if BANNED.search(script + " " + text):
         wrong.append("it uses a word the rules forbid")
     return mp4, wrong
 
 
-def work(limit=None, run=subprocess.run):
+def spoken(folder, started, fmt, cfg):
+    """How many characters of voice a job used, whether or not it ended well.
+    From the scripts written since it began; and when it died before writing
+    one, the usual figure for that kind of video, because the voice may
+    already have been paid for and under-counting is the worse mistake."""
+    if cfg.get("engine", "eleven") != "eleven":
+        return 0
+    done = [f for f in folder.glob("video-*.txt") if not f.stem.endswith("-caption")
+            and f.stat().st_mtime >= started - 1] if folder and folder.exists() else []
+    if done:
+        return sum(len(f.read_text(encoding="utf-8")) for f in done)
+    return content.CHARS.get(fmt, 700)
+
+
+RENDER_LIMIT = 1800      # seconds for one command, then it is stopped and counted as a failure
+
+
+def work(limit=None, run=subprocess.run, say=print):
     """Take from the queue until it is empty, the day's count is reached, or
-    the hours for rendering are over."""
+    the hours for rendering are over. Only this renders: nothing that reads or
+    reports ever calls it except the scheduled task."""
     cfg = local()
     if not intel.server() or not cfg:
-        print("nothing to do: this needs marketing/.cache/server.json and produce.json")
+        say("nothing to do: this needs marketing/.cache/server.json and produce.json")
         return 0
     state = intel.remote("GET", "config")
+    if state["stop"] or not state["production"]["on"]:
+        say("rendering is switched off")
+        return 0
     hours = state["production"]["render_hours"]
     if not hours[0] <= dt.datetime.now().hour < hours[1]:
-        print(f"outside the hours for rendering ({hours[0]}:00 to {hours[1]}:00)")
+        say(f"outside the hours for rendering ({hours[0]}:00 to {hours[1]}:00)")
         return 0
     if cfg.get("engine", "eleven") not in state["production"]["voice_providers"]:
-        print(f"the voice {cfg.get('engine')} is not one the config allows")
+        say(f"the voice {cfg.get('engine')} is not one the config allows")
         return 0
     import post_outbox
-    made = 0
-    while limit is None or made < limit:
+    made = taken = 0
+    # Never more jobs in one run than a day allows, whatever the queue says.
+    most = max(1, int(state["production"]["max_videos_per_day"]) * TRIES)
+    while (limit is None or made < limit) and taken < most:
         job = intel.remote("POST", "queue/take", {})["job"]
         if not job:
             break
+        taken += 1
         folder, cmds = steps(job, cfg)
         if not cmds:
             intel.remote("POST", "queue/finish", {"id": job["id"], "ok": False,
                                                   "note": "nothing on this machine to make it from"})
             continue
-        before = set(folder.glob("video-*.mp4")) if folder.exists() else set()
-        note, ok = "", True
+        started = time.time()
+        note, ok, voiced = "", True, False
         for cmd in cmds:
-            got = run(cmd, capture_output=True, text=True, cwd=str(intel.ROOT))
-            if got.returncode != 0:
-                ok, note = False, (got.stderr or got.stdout or "").strip().splitlines()[-1][:280]
+            voiced = voiced or "build_video.py" in " ".join(cmd)
+            try:
+                got = run(cmd, capture_output=True, text=True, cwd=str(intel.ROOT),
+                          timeout=RENDER_LIMIT)
+            except subprocess.TimeoutExpired:
+                ok, note = False, f"stopped after {RENDER_LIMIT // 60} minutes without finishing"
                 break
-        mp4, chars, aid = None, 0, None
+            if got.returncode != 0:
+                lines = (got.stderr or got.stdout or "").strip().splitlines()
+                ok, note = False, (lines[-1] if lines else "it failed and said nothing")[:280]
+                break
+        mp4, aid = None, None
         if ok:
-            mp4, wrong = check(folder, before)
+            mp4, wrong = check(folder, started)
             if wrong:
                 ok, note = False, "; ".join(wrong)
                 if mp4:
                     post_outbox.hold(mp4, note)
             else:
                 con = intel.db()
-                a = con.execute("SELECT id, voice_chars FROM assets WHERE path = ? ORDER BY "
-                                "made_at DESC", (str(mp4),)).fetchone()
+                a = con.execute("SELECT id FROM assets WHERE path = ? ORDER BY made_at DESC",
+                                (str(mp4),)).fetchone()
                 con.close()
-                aid, chars = (a["id"], a["voice_chars"] or 0) if a else (None, 0)
-                note = mp4.name
+                aid, note = (a["id"] if a else None), mp4.name
+        # What it cost is reported whether it worked or not.
+        chars = spoken(folder, started, job["format"], cfg) if voiced else 0
         said = intel.remote("POST", "queue/finish", {"id": job["id"], "ok": ok, "note": note,
                                                      "asset_id": aid, "chars": chars})["said"]
-        print(f"  {job['format']}: {job['subject'][:60]} -> {said}" + (f" ({note})" if note else ""))
+        say(f"  {job['format']}: {job['subject'][:60]} -> {said}" + (f" ({note})" if note else ""))
         made += 1 if ok else 0
     if made:
         intel.push(quiet=True)
-    print(f"{made} video(s) made and in the outbox")
+    say(f"{made} video(s) made and in the outbox")
     return made
 
 
@@ -321,7 +377,7 @@ def selftest(tmp):
     con.commit()
     intel.configure("production.max_videos_per_day", 2)
     intel.configure("production.min_score", 0.3)
-    content.plan(con, quiet=True, why={"x|recs": {"says": [
+    content.plan(con, quiet=True, form=lambda pid, market: None, why={"x|recs": {"says": [
         "The Lions allow 7.2 catches a game, the most in the league."]}})
     said = fill(con)
     assert said.startswith("2 queued"), said
@@ -375,14 +431,94 @@ def selftest(tmp):
     f, cmds = steps({"format": "miss", "player": "T P", "market": "recs",
                      "kickoff": "2026-11-27T01:20:00"}, cfg)
     assert "--missed" in cmds[0] and "2026-11-26" in cmds[0]
+    # Every job has a folder of its own.
+    a = steps({"id": 7, "format": "lesson", "subject": "x", "text": "y"}, cfg)[0]
+    b = steps({"id": 8, "format": "lesson", "subject": "x", "text": "y"}, cfg)[0]
+    assert a != b and "q7" in a.name
+
+    # Ten askers at once, three videos waiting: each video goes to one asker.
+    import threading
+    con.execute("DELETE FROM queue")
+    for n in range(3):
+        con.execute("INSERT INTO queue (day, created, format, subject, body, dollars) VALUES "
+                    "(?, ?, 'lesson', ?, '{}', 0.1)", (content.today(), intel.stamp(), f"race {n}"))
+    con.commit()
+    got, errors = [], []
+
+    def ask():
+        try:
+            c2 = db()
+            job = take(c2)
+            got.append(job["id"] if job else None)
+            c2.close()
+        except Exception as err:   # noqa: BLE001
+            errors.append(err)
+    threads = [threading.Thread(target=ask) for _ in range(10)]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    won = [g for g in got if g]
+    assert not errors and len(won) == 3 and len(set(won)) == 3, (got, errors)
+
     # The check on what was rendered.
     d = Path(tmp) / "q"
     d.mkdir(exist_ok=True)
-    assert check(d, set())[1] == ["no video was written"]
+    assert check(d, time.time())[1] == ["no video was written"]
+    # A second try writes the same name again. It is still found.
+    mp4 = d / "video-01-drew-lock.mp4"
+    good = "Drew Lock, on Sunday. The book says 1.5 touchdown passes."
+    for attempt in range(2):
+        started = time.time()
+        mp4.write_bytes(b"x")
+        mp4.with_suffix(".txt").write_text(good, encoding="utf-8")
+        mp4.with_name(mp4.stem + "-caption.txt").write_text(
+            "Drew Lock under 1.5 touchdown passes.\n\n" + intel.LEGAL, encoding="utf-8")
+        found, wrong = check(d, started)
+        assert found == mp4, (attempt, found)
+        # The file is not a real video, so its length is the only complaint:
+        # his surname is not a banned word.
+        assert not any("forbid" in w or "hit rate" in w for w in wrong), wrong
+    assert BANNED.search("This one is a lock.") and BANNED.search("the lock of the week")
+    assert BANNED.search("It is guaranteed.") and not BANNED.search(good)
+    # What a failed job cost is still reported.
+    assert spoken(d, started, "pick", cfg) == len(good)
+    assert spoken(Path(tmp) / "nothing-here", started, "pick", cfg) == content.CHARS["pick"]
+    assert spoken(d, started, "pick", {"engine": "kokoro"}) == 0
+    # A rate needs what the prices needed, whichever rate it is.
     assert intel.unfit("This was one of our elite picks, and those have been right 58 percent "
                        "of the time this season.")
+    assert intel.unfit("Touchdown picks we rate at 60 or better have come in 65 percent of "
+                       "the time, on 231 picks over two seasons.")
     assert not intel.unfit("Our elite picks have been right 58.1 percent of the time this "
                            "season, on 370 picks, and their prices needed 59.1.")
+    assert not intel.unfit("He gets 24 percent of the targets. We gave this one a 62 percent chance.")
+
+    # A render that hangs is stopped, counted as a failure, and paid for.
+    calls = []
+
+    def hang(cmd, **kw):
+        calls.append(kw.get("timeout"))
+        raise subprocess.TimeoutExpired(cmd, kw.get("timeout"))
+    sent = []
+    real_remote, real_server, real_local = intel.remote, intel.server, globals()["local"]
+    jobs = [{"id": 1, "format": "lesson", "subject": "x", "text": "y"}]
+
+    def fake_remote(method, path, body=None, **k):
+        if path == "config":
+            return dict(intel.config(), production=dict(intel.config()["production"],
+                                                        render_hours=[0, 24]))
+        if path == "queue/take":
+            return {"job": jobs.pop() if jobs else None}
+        sent.append(body)
+        return {"said": "failed"}
+    intel.remote, intel.server = fake_remote, lambda: {"api": "x", "key": "y"}
+    globals()["local"] = lambda: cfg
+    try:
+        assert work(run=hang, say=lambda *a: None) == 0
+    finally:
+        intel.remote, intel.server = real_remote, real_server
+        globals()["local"] = real_local
+    assert calls == [RENDER_LIMIT] and sent[0]["ok"] is False
+    assert "without finishing" in sent[0]["note"] and sent[0]["chars"] == content.CHARS["lesson"]
     con.close()
 
 

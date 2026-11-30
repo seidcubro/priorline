@@ -120,6 +120,8 @@ def db():
 
 
 def get(url, **q):
+    if intel.OFFLINE[0]:
+        raise OSError("offline: the tests do not reach the network")
     if q:
         url += "?" + urllib.parse.urlencode(q)
     with urllib.request.urlopen(urllib.request.Request(url, headers=AGENT), timeout=40) as r:
@@ -206,6 +208,23 @@ def sleeper_names():
     return names
 
 
+def football_page(name):
+    """The Wikipedia page that is this player and not somebody who shares his
+    name. The page under the bare name is taken only if it says football;
+    failing that, the one marked as the American football player; failing
+    that, none."""
+    for title in (name, f"{name} (American football)"):
+        try:
+            got = get("https://en.wikipedia.org/api/rest_v1/page/summary/"
+                      + urllib.parse.quote(title.replace(" ", "_"), safe=""))
+        except Exception:   # noqa: BLE001
+            continue
+        about = f"{got.get('description', '')} {got.get('extract', '')}".lower()
+        if got.get("type") == "standard" and "football" in about:
+            return got.get("title") or title
+    return None
+
+
 def trends(con, quiet=False):
     """Who is being talked about today. Each source fails on its own."""
     day, got = today(), {}
@@ -239,7 +258,10 @@ def trends(con, quiet=False):
     start = end - dt.timedelta(days=9)
     for name in sorted(who)[:60]:
         try:
-            page = urllib.parse.quote(name.replace(" ", "_"), safe="")
+            title = football_page(name)
+            if not title:
+                continue        # no page that is plainly him: nothing is better than a namesake
+            page = urllib.parse.quote(title.replace(" ", "_"), safe="")
             items = get("https://wikimedia.org/api/rest_v1/metrics/pageviews/per-article/"
                         f"en.wikipedia/all-access/user/{page}/daily/"
                         f"{start:%Y%m%d}/{end:%Y%m%d}")["items"]
@@ -259,10 +281,13 @@ def trends(con, quiet=False):
 
 def heat(con, name):
     """How much a player is being talked about today, 0 to 1, and why."""
+    # A headline counts for a player only when it has his whole name in it.
+    # On the surname alone, a Geno Smith story lifted DeVonta Smith's pick and
+    # was printed as the reason.
     rows = con.execute("SELECT * FROM trends WHERE day >= ? AND (subject = ? OR "
                        "(source = 'headline' AND subject LIKE ?))",
                        (intel.stamp(intel.now() - dt.timedelta(days=2))[:10], name,
-                        f"%{name.split()[-1]}%")).fetchall()
+                        f"%{name}%")).fetchall()
     score, why = 0.0, []
     for r in rows:
         if r["source"].startswith("sleeper"):
@@ -271,7 +296,7 @@ def heat(con, name):
         elif r["source"] == "looked up" and r["value"] >= 1.5:
             score += min(0.5, 0.2 * r["value"])
             why.append(r["note"])
-        elif r["source"] == "headline" and name.split()[-1] in r["subject"]:
+        elif r["source"] == "headline" and name in r["subject"]:
             score += 0.3
             why.append(f"in the news: {r['subject'][:80]}")
         elif r["source"] == "angle":
@@ -284,7 +309,7 @@ def heat(con, name):
 
 def inventory(con):
     """What has been made in the last two weeks, and of whom."""
-    since = (dt.datetime.now() - dt.timedelta(days=14)).isoformat()
+    since = (intel.now() - dt.timedelta(days=14)).isoformat()
     rows = con.execute("SELECT format, player, market, made_at FROM assets WHERE made_at >= ?",
                        (since,)).fetchall()
     share = {f: sum(1 for r in rows if r["format"] == f) / max(len(rows), 1) for f in MIX}
@@ -541,14 +566,14 @@ def command(c, day):
     return f"python scripts/build_video.py marketing/social/posts/<the day's folder> --best {music}"
 
 
-def plan(con=None, quiet=False, why=None):
+def plan(con=None, quiet=False, why=None, form=recent):
     """Rank everything there is and keep the day's list."""
     con = con or db()
     try:
         why = why if why is not None else get(f"{API}/edges/why")["why"]
     except Exception:   # noqa: BLE001
         why = {}
-    ranked = score(con, candidates(con, why))
+    ranked = score(con, candidates(con, why, form=form))
     picked = choose(ranked)
     day = today()
     con.execute("DELETE FROM content_plan WHERE day = ?", (day,))
@@ -611,7 +636,28 @@ def selftest(tmp):
     why = {"x|recs": {"says": ["The Lions allow 7.2 catches a game, the most in the league.",
                                "He draws 20% of his team's targets."]}}
     con.execute("UPDATE board SET number = 3.1")
+    # A headline about another man with the same surname is not about him.
+    con.execute("INSERT OR REPLACE INTO trends VALUES (?, 'headline', "
+                "'Geno Star throws four touchdowns in comeback win', 1, '')", (today(),))
     con.commit()
+    assert not any("in the news" in w for w in heat(con, "Big Star")[1])
+    con.execute("INSERT OR REPLACE INTO trends VALUES (?, 'headline', "
+                "'Big Star questionable for Sunday with a hamstring', 1, '')", (today(),))
+    con.commit()
+    assert any("in the news" in w for w in heat(con, "Big Star")[1])
+    # Page views are only taken from a page that is plainly the player.
+    real_get = globals()["get"]
+    pages = {"Josh_Allen": {"type": "disambiguation", "description": "name"},
+             "Josh_Allen_(American_football)": {"type": "standard", "title": "Josh Allen (x)",
+                                                "description": "American football quarterback"},
+             "Some_Poet": {"type": "standard", "description": "English poet", "extract": "verse"}}
+    globals()["get"] = lambda url, **q: pages[url.rsplit("/", 1)[-1].replace("%28", "(").replace(
+        "%29", ")")]
+    try:
+        assert football_page("Josh Allen") == "Josh Allen (x)"
+        assert football_page("Some Poet") is None
+    finally:
+        globals()["get"] = real_get
     lately = lambda pid, market: [6, 7, 5, 8, 6, 2, 9, 7, 6, 5]     # noqa: E731
     ranked = score(con, candidates(con, why, form=lately))
     kinds = {c["format"] for c in ranked}
@@ -624,7 +670,7 @@ def selftest(tmp):
     picked = choose(ranked)
     assert len({c["player"] for c in picked if c["player"]}) == sum(1 for c in picked if c["player"])
     assert max(sum(1 for c in picked if c["format"] == f) for f in kinds) <= 2
-    got = plan(con, quiet=True, why=why)
+    got = plan(con, quiet=True, why=why, form=lately)
     assert got and latest(con)[1][0]["subject"] == got[0]["subject"]
     # Made once already: the same subject drops down the list.
     first = got[0]

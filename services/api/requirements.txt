@@ -14,4 +14,4 @@ tzdata==2024.2
 # The marketing's weekly reading (scripts/marketing_research.py) calls the
 # Claude API. Nothing the site serves uses it, and with no ANTHROPIC_API_KEY
 # set it is never called.
-anthropic
+anthropic==2.14.0

@@ -8,6 +8,15 @@
 	tls {$ACME_EMAIL}
 
 	# The API is the only thing behind this. The frontend is on Vercel.
+	# Nothing sent to this API is large. The visit counter takes a few hundred
+	# bytes from anyone, with no key, and with no limit here a single request
+	# could hand the box as much as it liked to hold in memory. Five megabytes
+	# is room for the one big thing there is, my own machine sending its
+	# record, and refuses everything past that before the API ever sees it.
+	request_body {
+		max_size 5MB
+	}
+
 	reverse_proxy api:8000
 
 	encode gzip zstd

@@ -1,0 +1,97 @@
+# Stabilisation: every finding from the two reviews
+
+Two reviews of the marketing work, on 30 November 2026, found 31 things. This
+is all of them in one list: what was wrong, what was done, where, what test
+now fails if it comes back, and how far it has been proven.
+
+How far something has been proven is one of four things, and they are not the
+same thing:
+
+- **Tested**: a test fails if it breaks. The tests run on a throwaway record
+  with the network off.
+- **Rehearsed**: also run in a Linux container on a copy of the real record.
+- **Live**: seen working on the server.
+- **Mine to do**: needs something only I can do.
+
+Nothing below is marked live until it has been deployed and seen.
+
+## Could cost money or take the server down
+
+| # | What was wrong | What was done | Where | Test | Proven |
+|---|---|---|---|---|---|
+| A1 | The public visit counter read a whole request into memory before checking its size | A stated length over 2,000 bytes is refused unread; a body with no stated length is read in pieces and dropped as it passes the limit; the proxy refuses anything over 5 MB | `routes/visits.py` `small_body`, `deploy/Caddyfile` | `test_limits.py`: three body tests | Tested |
+| A2 | The marketing routes pointed the whole process's output at a buffer; two requests at once could lose it for good | The functions return their text; the capture is gone | `routes/marketing.py`, `health_text`, `unmatched_text`, `link`, `report(quiet)`, `dashboard(quiet)` | `test_marketing_routes_leave_the_process_output_alone` | Tested |
+| A3 | Two askers could be handed the same video | Taking a job happens inside one write lock and only succeeds if the row was still waiting | `marketing_produce.take` | ten threads, three jobs, each to one | Tested |
+| A4 | The weekly reading checked its budget once and could then spend several times it | Money is set aside before every turn; a turn that does not fit is not made; three turns at most; a smaller reply limit | `marketing_research.reserve`, `settle`, `weekly` | limit holds across turns; six threads for one dollar | Tested |
+| A5 | A video that failed its check reported no voice cost | Characters are counted from the scripts written since the job began, pass or fail; the usual figure when it died before writing one | `marketing_produce.spoken`, `work` | failed and hung jobs report characters | Tested |
+| R1 | The weekly reading spent $0.20, kept nothing and counted as done | Every run is written down; a reply with no list is not counted as done, is tried once more, then left for the week | `weekly`, `keep_log` | no-list reply: skipped, retried, stopped | Tested. Why the first run came back empty is still unknown: its reply was not kept |
+| R6 | Running `collect` by hand rendered videos | Only the scheduled task or `work` renders | `marketing_intel.sync` | a manual run starts nothing, the quiet run does | Tested |
+| A13 | One odds pull could ask for every game left in the season | Twenty games a call unless `force=true` | `routes/odds.py` `refuse_if_too_many` | `test_one_odds_pull_cannot_pay_for_a_season` | Tested |
+| A14 | A render that hung blocked the queue for good | Thirty minutes, then stopped and counted as a failure | `marketing_produce.work` | hung render | Tested |
+
+## Could put something wrong in front of people
+
+| # | What was wrong | What was done | Where | Test | Proven |
+|---|---|---|---|---|---|
+| A10 | The dashboard trusted any cell beginning with a span tag | Only markup this code wrote is trusted; links must be web addresses | `marketing_strategy.Raw`, `table` | a caption, a headline and a finding that try to be markup | Tested |
+| R5 | "65 percent of the time" was said with no word of what the prices needed, and the gate only looked at sentences with "elite" | The rate is no longer said; the gate refuses any rate without "needed" in that sentence or the next | `build_video.rules`, `marketing_intel.unfit` | four sentences, two refused | Tested. Eight rendered videos are now in `HELD - do not post` |
+| R3 | Holding one video took another whose name began the same way | Exactly its own three files | `post_outbox.belongs`, `hold`, `send` | `post_outbox.selftest` | Tested |
+| R4 | Any video about Drew Lock was refused | "lock" only as the betting word | `marketing_produce.BANNED` | his name passes, "a lock" does not | Tested |
+| R2 | A second try at a video was always marked failed | The video is the one written since the job began; every job has a folder of its own | `check`, `steps` | two tries, same name | Tested |
+| A8 | A headline about another player with the same surname lifted the wrong pick | The whole name has to be in it | `marketing_content.heat` | Geno Star and Big Star | Tested |
+| A9 | Page views could be for a namesake | Only a page that says football, or the one marked as the football player | `football_page` | Josh Allen, and a poet | Tested |
+
+## Could corrupt the record
+
+| # | What was wrong | What was done | Where | Test | Proven |
+|---|---|---|---|---|---|
+| A6 | Videos were stamped in my machine's time with no zone; the server read it as UTC | Stamped in UTC and saying so; old stamps converted on my machine and carried up by the next push | `made_now`, `as_utc`, `existed` | same instant either way | Tested |
+| A7 | After a restore, tied posts had no numbers | Readings are found by the post's own id | `marketing_strategy.posts` | a video with an empty reel id | Tested |
+| R7 | The same decision was recorded twice after the push | Decisions are matched by what they are; a second copy within two days is kept and marked as a copy | `decision_uid`, `same_decisions`, `absorb` | two copies, version up by one, both kept | Tested |
+| R8 | One wrong setting stopped the worker every hour | Kind, range and permitted values are checked before a setting is saved | `marketing_intel.checked` | eleven bad settings refused | Tested |
+| A15 | Every sync sent everything, and would fail at 2,000 videos | What is new since the last send, two hundred at a time; `push --all` to reconcile | `marketing_intel.push` | a video sent twice or older changes nothing | Tested |
+| A16 | "Daily" was every twenty hours | Once per day from 11:00 UTC; weekly once per week | `marketing_run.due`, `workday` | `marketing_run.selftest` | Rehearsed |
+| A18 | The caption test's baseline was not the caption in use | The caption in use is listed first | `EXPERIMENTS`, `seed` | first version equals the default | Tested |
+
+## Smaller
+
+| # | What was wrong | What was done | Where | Proven |
+|---|---|---|---|---|
+| A11 | The hourly job paged every hour while the API was down | It skips when the container is not running | `deploy/run_marketing.sh` | Mine to do: stop the container and run it |
+| A12 | The tests ran nowhere | CI runs the API tests and the marketing self-test | `.github/workflows/ci.yml` | Mine to do: watch the next push go green |
+| R9 | The replay script's player join was wrong, and a failed query printed as zero picks | Joined on the league id; a query that did not run prints NOT MEASURED | `lab/training/research_replay_rules.py` | Mine to do: run it again |
+| R10 | Tests reached the network | One switch turns it off for every test | `OFFLINE` | Tested |
+| R11 | The Claude SDK was unpinned | Pinned at 2.14.0, the version the server built with | `requirements.txt` | Tested by the image building |
+| R12 | An argument nothing read | Removed | `marketing_research.spent` | Tested |
+| R13 | A player with no graded picks gave a bare key error | A plain message | `build_video.record_for` | By reading |
+| A17 | Two empty stray folders | Removed. The 70 MB database dump is still in the project folder | | Mine to do: move the dump |
+
+## Not fixed, and why
+
+- **The Instagram token can still post, message and manage ads.** Only I can
+  make a new one. Made through Instagram Login it has only the read
+  permissions and renews itself.
+- **Token renewal has never run against a live token.**
+- **Why the first weekly reading came back empty.** The reply was not kept.
+  The next run will be.
+- **The quarterback rule in the replay** is measured only once the script is
+  run again.
+- **The short-line rule cannot be replayed.** Which linemen were out was not
+  stored for earlier weeks.
+
+## Not yet looked at
+
+The two reviews did not read the training pipeline, the ingestion job,
+`routes/jobs.py`, most of the web app, `scheduled_update.sh` or the lab
+scripts. Each is its own pass. None has been started.
+
+## What has to be seen on the server before any of this is called done
+
+1. The API restarts and the hourly timer fires on its own.
+2. A request of ten megabytes to `/api/v1/visits` is refused by the proxy.
+3. `stop` set to true stops the queue and the reading, and set to false
+   starts them.
+4. One weekly reading, with the day's limit set for it, writes its log.
+5. One voiced video goes from the queue to the outbox, and the ledger shows
+   what it cost.
+6. A backup from Drive opens and counts the same as the server.

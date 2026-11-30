@@ -73,6 +73,7 @@ INSTA = "https://graph.instagram.com/v21.0"
 LEGAL = "21+. Projections, not betting advice. Gambling problem? Call 1-800-GAMBLER."
 WAIT = [2.0]                      # seconds before the first retry
 OUTBOX = [True]                   # off in the tests, which must not write to Drive
+OFFLINE = [False]                 # on in the tests: nothing may reach the network or spend
 BUSY = 80                         # percent of the hourly allowance, then stop
 # Hours after posting at which a post's numbers are kept, so that two posts are
 # only ever compared at the same age.
@@ -181,28 +182,75 @@ def config():
     return out
 
 
+FORMATS = ("pick", "called", "miss", "best", "receipt", "stat", "lesson", "product", "versus",
+           "compare", "weekly", "model", "update")
+ALLOWED = {"production.formats": FORMATS,
+           "production.voice_providers": ("eleven", "kokoro", "edge"),
+           "research.daily_model": ("claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5"),
+           "research.weekly_model": ("claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5")}
+RANGES = {"production.max_videos_per_day": (0, 20), "production.experiment_share": (0, 1),
+          "production.min_score": (0, 1), "research.weekly_searches": (0, 20),
+          "production.max_spend_per_day": (0, 100), "production.max_spend_per_month": (0, 1000),
+          "research.max_spend_per_day": (0, 100), "research.max_spend_per_month": (0, 1000),
+          "production.voice_dollars_per_1000_chars": (0, 10)}
+
+
+def checked(key, was, value):
+    """A value in the kind and the range the setting needs, or a refusal that
+    says why. It has to be refused here: the job that reads a bad setting has
+    no screen to complain on, and would simply stop every hour."""
+    def no(why):
+        raise SystemExit(f"{key} was not changed: {why}")
+    if isinstance(was, bool):
+        if not isinstance(value, bool):
+            if str(value).lower() not in ("1", "0", "true", "false", "on", "off", "yes", "no"):
+                no("it is a switch, so true or false")
+            value = str(value).lower() in ("1", "true", "on", "yes")
+    elif isinstance(was, (int, float)):
+        try:
+            value = type(was)(float(value))
+        except (TypeError, ValueError):
+            no("it needs a number")
+        lo, hi = RANGES.get(key, (0, float("inf")))
+        if not lo <= value <= hi:
+            no(f"it has to be between {lo} and {hi}")
+    elif isinstance(was, list):
+        if not isinstance(value, list):
+            value = [x.strip() for x in str(value).split(",") if x.strip()]
+        if key == "production.render_hours":
+            try:
+                value = [int(x) for x in value]
+            except (TypeError, ValueError):
+                no("it needs two whole hours, like 8,23")
+            if len(value) != 2 or not 0 <= value[0] < value[1] <= 24:
+                no("it needs a start hour and a later end hour, both from 0 to 24")
+        else:
+            bad = [x for x in value if x not in ALLOWED.get(key, value)]
+            if bad or not value:
+                no(f"{', '.join(map(str, bad)) or 'nothing'} is not one of "
+                   f"{', '.join(ALLOWED.get(key, []))}")
+    elif key in ALLOWED and value not in ALLOWED[key]:
+        no(f"{value} is not one of {', '.join(ALLOWED[key])}")
+    return value
+
+
 def configure(key, value):
     """Change one setting, e.g. production.max_videos_per_day. A key that does
-    not exist or a value of the wrong kind is refused, so a typo cannot quietly
-    turn a limit off."""
+    not exist, or a value of the wrong kind or out of range, is refused, so a
+    typo cannot quietly turn a limit off or stop a job."""
     parts = key.split(".")
     spot = DEFAULT_CONFIG
     for p in parts[:-1]:
         spot = spot.get(p) if isinstance(spot, dict) else None
-    if not isinstance(spot, dict) or parts[-1] not in spot:
+    if not isinstance(spot, dict) or parts[-1] not in spot or isinstance(spot[parts[-1]], dict):
         raise SystemExit(f"there is no setting called {key}")
     was = spot[parts[-1]]
-    if isinstance(was, bool):
-        if not isinstance(value, bool):
-            value = str(value).lower() in ("1", "true", "on", "yes")
-    elif isinstance(was, (int, float)):
-        value = type(was)(float(value))
-    elif isinstance(was, list) and not isinstance(value, list):
-        value = [x.strip() for x in str(value).split(",") if x.strip()]
-        if was and isinstance(was[0], int):
-            value = [int(x) for x in value]
+    value = checked(key, was, value)
     f = HOME / "config.json"
-    cur = json.loads(f.read_text(encoding="utf-8-sig")) if f.exists() else {}
+    try:
+        cur = json.loads(f.read_text(encoding="utf-8-sig")) if f.exists() else {}
+    except ValueError:
+        cur = {}
     spot = cur
     for p in parts[:-1]:
         spot = spot.setdefault(p, {})
@@ -223,17 +271,34 @@ def configure(key, value):
     return value
 
 
+RATE = re.compile(r"percent of the time", re.I)
+
+
 def unfit(script):
-    """Why a video's words may not be posted, or None. One rule so far: the
-    elite hit rate without how many picks it is on and what the prices needed."""
-    s = script or ""
-    if "elite" in s and re.search(r"percent of the time", s) and "needed" not in s:
-        return ("it gives the elite hit rate without how many picks it is on or what "
-                "their prices needed")
+    """Why a video's words may not be posted, or None.
+
+    The rule: nobody is told how often something has been right without being
+    told, in the same breath, what its prices needed. A hit rate alone reads
+    as an edge, and at these prices it usually is not one. So every sentence
+    that gives a rate has to carry the word needed, itself or in the sentence
+    after it. That covers the elite tier and every other rate the same way.
+    """
+    said = re.split(r"(?<=[.!?])\s+(?=[A-Z])", (script or "").replace("\n", " "))
+    for i, s in enumerate(said):
+        if RATE.search(s) and "needed" not in s and "needed" not in " ".join(said[i + 1:i + 2]):
+            return ("it gives a hit rate without what the prices needed: \""
+                    + s.strip()[:90] + "\"")
     return None
 
 
-ADDED = {"assets": {"parts": "TEXT", "facts": "TEXT", "arms": "TEXT", "strategy": "INTEGER"},
+def decision_uid(variable, old, new, reason):
+    """What a decision is, apart from when it was written down. The same
+    decision recorded on two machines has the same one."""
+    return hashlib.sha1(f"{variable}|{old}|{new}|{reason}".encode()).hexdigest()[:12]
+
+
+ADDED = {"decisions": {"uid": "TEXT"},
+         "assets": {"parts": "TEXT", "facts": "TEXT", "arms": "TEXT", "strategy": "INTEGER"},
          "snapshots": {"media_id": "TEXT", "bucket": "INTEGER", "follows": "REAL"},
          "findings": {"category": "TEXT", "area": "TEXT", "url": "TEXT", "collected": "TEXT",
                       "limitations": "TEXT", "relevance": "TEXT", "hypothesis": "TEXT",
@@ -274,6 +339,18 @@ def db():
         for col, kind in cols.items():
             if col not in have:
                 con.execute(f"ALTER TABLE {table} ADD COLUMN {col} {kind}")
+    if con.execute("SELECT 1 FROM decisions WHERE uid IS NULL LIMIT 1").fetchone():
+        for d in con.execute("SELECT * FROM decisions WHERE uid IS NULL").fetchall():
+            con.execute("UPDATE decisions SET uid = ? WHERE id = ?",
+                        (decision_uid(d["variable"], d["old"], d["new"], d["reason"]), d["id"]))
+        same_decisions(con)
+    if not ON_SERVER and con.execute("SELECT 1 FROM assets WHERE made_at IS NOT NULL AND "
+                                     "made_at NOT LIKE '%+%' LIMIT 1").fetchone():
+        # Old videos were stamped in my machine's own time. Said in UTC here,
+        # where that time is known; the next push carries it to the server.
+        for a in con.execute("SELECT id, made_at FROM assets WHERE made_at NOT LIKE '%+%'").fetchall():
+            fixed = as_utc(a["made_at"]).replace(tzinfo=dt.timezone.utc).isoformat(timespec="seconds")
+            con.execute("UPDATE assets SET made_at = ? WHERE id = ?", (fixed, a["id"]))
     if con.execute("SELECT 1 FROM snapshots s JOIN assets a ON a.id = s.asset_id WHERE "
                    "s.media_id IS NULL AND a.reel_id IS NOT NULL LIMIT 1").fetchone():
         con.execute("UPDATE snapshots SET media_id = (SELECT reel_id FROM assets WHERE id = "
@@ -343,6 +420,21 @@ ASSET_COLS = ["id", "made_at", "path", "format", "objective", "player", "team", 
               "result", "parts", "facts", "arms", "strategy"]
 
 
+def same_decisions(con):
+    """One decision written down twice, within two days, is one decision. The
+    later copy is kept and marked as a copy, so the history loses nothing and
+    the strategy version counts it once."""
+    seen = {}
+    for d in con.execute("SELECT * FROM decisions WHERE undone IS NULL ORDER BY at, id").fetchall():
+        first = seen.get(d["uid"])
+        if first and abs((dt.datetime.fromisoformat(d["at"])
+                          - dt.datetime.fromisoformat(first["at"])).total_seconds()) < 2 * 86400:
+            con.execute("UPDATE decisions SET undone = ? WHERE id = ?",
+                        (f"the same decision as number {first['id']}, recorded twice", d["id"]))
+        else:
+            seen[d["uid"]] = d
+
+
 def store(rows):
     """Take videos made elsewhere into this record. Sent again, a video is
     updated and never doubled, and its tie to a reel is left alone."""
@@ -364,7 +456,7 @@ def store(rows):
 
 
 HISTORY = {"media": ("media_id",), "snapshots": ("media_id", "taken_at"),
-           "account": ("taken_at",), "decisions": ("at", "variable")}
+           "account": ("taken_at",), "decisions": ("uid",)}
 
 
 def counts(con=None):
@@ -392,6 +484,9 @@ def absorb(tables):
         n = 0
         for row in tables.get(name) or []:
             row = {k: v for k, v in row.items() if k in have and k != "id"}
+            if name == "decisions":
+                row["uid"] = decision_uid(row.get("variable"), row.get("old"), row.get("new"),
+                                          row.get("reason"))
             where = " AND ".join(f"{k} IS ?" for k in keys)
             if con.execute(f"SELECT 1 FROM {name} WHERE {where}",
                            [row.get(k) for k in keys]).fetchone():
@@ -412,42 +507,64 @@ def absorb(tables):
     return out
 
 
-def push(quiet=False):
-    """Send the server every video on file here. Safe to run as often as I like."""
+BATCH = 200
+
+
+def push(quiet=False, everything=False):
+    """Send the server what it does not have yet: videos made or made again
+    since the last send, and the history taken here since then. `everything`
+    sends the lot, for the first time or to put the two back in step. Either
+    way a row the server already holds is left as it is, so this is safe to
+    run as often as I like, and to run again after it fails half way."""
     if not server():
         if not quiet:
             print("no server saved (marketing/.cache/server.json), so the record is local")
         return 0
     con = db()
-    rows = [{c: a[c] for c in ASSET_COLS} for a in con.execute("SELECT * FROM assets")]
+    last = None if everything else noted(con, "pushed_at")
+    started = stamp()
+    rows = [{c: a[c] for c in ASSET_COLS} for a in con.execute("SELECT * FROM assets")
+            if not last or as_utc(a["made_at"], local=False) >= dt.datetime.fromisoformat(last)
+            - dt.timedelta(hours=1)]
     tied = [(a["id"], a["reel_url"]) for a in con.execute(
-        "SELECT id, reel_url FROM assets WHERE reel_url IS NOT NULL")]
+        "SELECT id, reel_url FROM assets WHERE reel_url IS NOT NULL")] if not last else []
     keys = ("statement", "category", "area", "evidence", "confidence", "source", "url",
             "collected", "limitations", "relevance", "hypothesis")
     known = [{k: r[k] for k in keys if r[k] is not None}
-             for r in con.execute("SELECT * FROM findings")]
+             for r in con.execute("SELECT * FROM findings WHERE ? IS NULL OR updated >= ?",
+                                  (last, last))]
+    mine = counts(con)
+    tables = {"media": [dict(r) for r in con.execute("SELECT * FROM media")],
+              "account": [dict(r) for r in con.execute(
+                  "SELECT * FROM account WHERE ? IS NULL OR taken_at >= ?", (last, last))],
+              "decisions": [dict(r) for r in con.execute("SELECT * FROM decisions")],
+              "snapshots": [dict(r) for r in con.execute(
+                  "SELECT * FROM snapshots WHERE ? IS NULL OR taken_at >= ?", (last, last))]}
     con.close()
-    got = remote("POST", "assets", {"assets": rows})
-    # What is known, and which reel is which video, go up too. Both are safe
-    # to send again: a finding is matched on its words, a tie on the reel.
-    remote("POST", "findings", {"findings": known})
+    stored = 0
+    for i in range(0, len(rows), BATCH):
+        stored += remote("POST", "assets", {"assets": rows[i:i + BATCH]})["stored"]
+    if known:
+        remote("POST", "findings", {"findings": known})
+    moved = None
+    snaps = tables.pop("snapshots")
+    for i in range(0, max(len(snaps), 1), BATCH * 5):
+        moved = remote("POST", "history", {"tables": {**tables, "snapshots": snaps[i:i + BATCH * 5]}})
+        tables = {}                      # the small tables go once, with the first batch
+    # After the posts are there, so that a tie has something to be made to.
     for aid, url in tied:
         remote("POST", "link", {"asset": aid, "url": url})
-    # And the history: every post and every reading taken here.
     con = db()
-    mine = counts(con)
-    tables = {name: [dict(r) for r in con.execute(f"SELECT * FROM {name}")] for name in HISTORY}
+    note(con, "pushed_at", started)
+    con.commit()
     con.close()
-    moved = remote("POST", "history", {"tables": tables})
     if not quiet:
-        print(f"{got['stored']} video(s), {len(known)} finding(s) and {len(tied)} reel tie(s) "
-              "on the server's record")
-        print("history added there: " + ", ".join(f"{n} {t}" for t, n in moved["added"].items()))
+        print(f"{stored} video(s), {len(known)} finding(s) and {len(tied)} reel tie(s) sent")
         print(f"{'':<12}{'here':>8}{'server':>8}")
-        for k in ("assets", "media", "snapshots", "findings", "decisions", "account", "tied"):
+        for k in ("assets", "media", "snapshots", "findings", "account", "tied"):
             flag = "" if moved["now"][k] >= mine[k] else "   <- the server has fewer"
             print(f"{k:<12}{mine[k]:>8}{moved['now'][k]:>8}{flag}")
-    return got["stored"]
+    return stored
 
 
 def job(name):
@@ -489,6 +606,26 @@ def noted(con, key):
 
 # ---------------------------------------------------------------- the videos
 
+def made_now():
+    """When a video is made, in UTC and saying so. It used to be written in my
+    machine's own time with no zone, and the server read it as UTC: every
+    video looked five hours older than it was, which is long enough for a
+    reel to be tied to a video that did not exist yet."""
+    return dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+
+
+def as_utc(made_at, local=True):
+    """A made_at as a plain UTC time. One with a zone is exact. An old one
+    without is my machine's own time: read as such here, and as UTC on the
+    server, where nothing better is known until the next push corrects it."""
+    t = dt.datetime.fromisoformat(str(made_at))
+    if t.tzinfo is None:
+        if ON_SERVER or not local:
+            return t
+        t = t.astimezone()
+    return t.astimezone(dt.timezone.utc).replace(tzinfo=None)
+
+
 def register(path, meta):
     """Called by the video builder for every video it writes. Never raises: a
     failure here must not cost a rendered video."""
@@ -521,7 +658,7 @@ def register(path, meta):
         con.execute(f"INSERT INTO assets ({', '.join(cols)}) VALUES "
                     f"({', '.join('?' * len(cols))}) ON CONFLICT(id) DO UPDATE SET "
                     + ", ".join(f"{c} = excluded.{c}" for c in cols[1:]),
-                    [aid, dt.datetime.now().isoformat(timespec="seconds"), str(path)] + list(m.values()))
+                    [aid, made_now(), str(path)] + list(m.values()))
         keep_caption(con, aid, arms.get("caption") or "detail", m["caption"])
         con.commit()
         con.close()
@@ -625,9 +762,11 @@ def short_link(url):
 
 
 def link(key, url):
+    """Tie a posted reel to its video. Returns what it did, in words."""
     con = db()
     row = find(con, key)
     if not row:
+        con.close()
         raise SystemExit(f"nothing on file matches {key}")
     con.execute("UPDATE assets SET reel_url = ? WHERE id = ?", (url, row["id"]))
     for m in con.execute("SELECT * FROM media").fetchall():
@@ -635,7 +774,7 @@ def link(key, url):
             tie(con, m["media_id"], row["id"], "by hand")
     con.commit()
     con.close()
-    print(f"{row['id']} ({leaf(row['path'])}) is {url}")
+    return f"{row['id']} ({leaf(row['path'])}) is {url}"
 
 
 def tie(con, media_id, asset_id, how):
@@ -781,8 +920,7 @@ def folder_day(path):
 def existed(asset):
     """When the video file came to exist, in UTC. A reel cannot be a video
     that was made after it was posted."""
-    made = dt.datetime.fromisoformat(asset["made_at"][:19]).astimezone(dt.timezone.utc)
-    made = made.replace(tzinfo=None)
+    made = as_utc(asset["made_at"])
     if asset["voice"] == "unknown":
         # Read back from disk long after it was made: the file knows better.
         try:
@@ -1136,34 +1274,47 @@ def backup(quiet=False):
     return target
 
 
-def unmatched():
+def unmatched_text():
     con = db()
     rows = con.execute("SELECT * FROM media WHERE asset_id IS NULL ORDER BY posted_at DESC").fetchall()
-    if not rows:
-        print("every post on the account is tied to a video, or is not a reel")
+    out = [] if rows else ["every post on the account is tied to a video, or is not a reel"]
     for m in rows:
-        print(f"{m['posted_at'][:16]}  {m['kind'] or '?':<5} {m['permalink']}")
-        print(f"    {(m['caption'] or '').splitlines()[0][:90] if m['caption'] else ''}")
+        out.append(f"{m['posted_at'][:16]}  {m['kind'] or '?':<5} {m['permalink']}")
+        out.append(f"    {(m['caption'] or '').splitlines()[0][:90] if m['caption'] else ''}")
         for aid in json.loads(m["candidates"] or "[]"):
             a = con.execute("SELECT * FROM assets WHERE id = ?", (aid,)).fetchone()
-            print(f"    could be {aid}  {folder(a['path'])}/{leaf(a['path'])}")
+            if a:
+                out.append(f"    could be {aid}  {folder(a['path'])}/{leaf(a['path'])}")
     con.close()
+    return "\n".join(out)
 
 
-def health():
+def unmatched():
+    print(unmatched_text())
+
+
+def health_text():
+    """The state of the Instagram reading, as text. It returns the text and
+    prints nothing, so the server can serve it without touching its own output."""
     con = db()
+    out = []
     for key, label in (("api", "Instagram"), ("last_read", "last read (UTC)"),
                        ("token_kind", "token"), ("token_since", "token saved (UTC)"),
                        ("token_expires", "token ends (UTC)"), ("scopes", "may do"),
                        ("allowance_used", "hourly allowance used, %"), ("backup", "last backup")):
-        print(f"{label:<28} {noted(con, key) or 'not known'}")
+        out.append(f"{label:<28} {noted(con, key) or 'not known'}")
     row = con.execute("SELECT * FROM account ORDER BY taken_at DESC").fetchone()
     if row:
-        print(f"{'followers':<28} {row['followers']:.0f}")
+        out.append(f"{'followers':<28} {row['followers']:.0f}")
     # Looking must not queue behind the collector.
     con.execute("PRAGMA busy_timeout=300")
-    alerts(con)
+    alerts(con, out.append)
     con.close()
+    return "\n".join(out)
+
+
+def health():
+    print(health_text())
 
 
 def sync(quiet=False):
@@ -1195,16 +1346,20 @@ def sync(quiet=False):
     except Exception as err:   # noqa: BLE001
         say(f"could not reach the server: {err}")
         return
+    # Rendering spends voice credits, so it is only ever started by the
+    # scheduled task (which runs this quietly) or by asking for it by name
+    # with `marketing_produce.py work`. Running `collect` by hand to look at
+    # numbers must never cost anything.
+    if not quiet:
+        return
     try:
-        import contextlib
-        import io
         import marketing_produce
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            marketing_produce.work()
-        say(out.getvalue().strip())
+        marketing_produce.work(say=lambda *a: None)
     except Exception as err:   # noqa: BLE001
-        say(f"rendering stopped: {err}")
+        try:
+            (CACHE / "render-error.txt").write_text(f"{stamp()} {err}\n", encoding="utf-8")
+        except OSError:
+            pass
 
 
 def claims():
@@ -1215,8 +1370,8 @@ def claims():
     bad = [a for a in con.execute("SELECT * FROM assets ORDER BY made_at") if unfit(a["script"])]
     for a in bad:
         print(f"{'POSTED ' if a['reel_id'] else 'not posted'}  {folder(a['path'])}/{leaf(a['path'])}")
-    print(f"{len(bad)} video(s) say the elite rate without its sample or what the prices "
-          "needed. Render those again before posting them.")
+    print(f"{len(bad)} video(s) give a hit rate without what the prices needed. Render "
+          "those again before posting them.")
     con.close()
     return bad
 
@@ -1240,6 +1395,7 @@ def selftest():
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         tmp = Path(tmp)
         global HOME
+        OFFLINE[0] = True
         DB[0] = tmp / "t.db"
         TOKEN[0] = tmp / "none.json"
         HOME = tmp
@@ -1323,14 +1479,63 @@ def selftest():
         marketing_research.selftest(tmp)
         import marketing_produce
         marketing_produce.selftest(tmp)
+        # Looking never renders. Only the scheduled, quiet run does.
+        import marketing_produce
+        started = []
+        real = (marketing_produce.work, globals()["server"], globals()["remote"], globals()["push"])
+        marketing_produce.work = lambda **k: started.append(1)
+        globals()["server"] = lambda: {"api": "x", "key": "y"}
+        globals()["remote"] = lambda *a, **k: {"alerts": []}
+        globals()["push"] = lambda **k: 0
+        try:
+            sync(quiet=False)
+            assert started == [], "a manual collect started a render"
+            sync(quiet=True)
+            assert started == [1]
+        finally:
+            marketing_produce.work, globals()["server"], globals()["remote"], globals()["push"] = real
+        import marketing_run
+        marketing_run.selftest()
+        import post_outbox
+        (tmp / "ob").mkdir()
+        post_outbox.selftest(tmp / "ob")
         # Settings: a real key changes, a wrong one is refused, a broken file is survived.
         assert configure("production.max_videos_per_day", "3") == 3
         assert config()["production"]["max_videos_per_day"] == 3
-        try:
-            configure("production.max_vidoes", 9)
-            raise AssertionError("a misspelt setting was accepted")
-        except SystemExit:
-            pass
+        assert configure("production.render_hours", "9,22") == [9, 22]
+        for key, value in (("production.max_vidoes", 9), ("production.render_hours", "8"),
+                           ("production.render_hours", "22,8"), ("production.formats", "pick,nope"),
+                           ("production.max_videos_per_day", -1), ("production.max_videos_per_day", "x"),
+                           ("production.experiment_share", 1.5), ("research.weekly_model", "gpt"),
+                           ("production.voice_providers", ""), ("stop", "maybe"),
+                           ("production", "x")):
+            try:
+                configure(key, value)
+                raise AssertionError(f"{key} = {value!r} was accepted")
+            except SystemExit:
+                pass
+        assert config()["production"]["render_hours"] == [9, 22]
+        # A video is stamped in UTC and says so; an old stamp without a zone
+        # is read as this machine's own time and comes out the same instant.
+        assert made_now().endswith("+00:00")
+        local = dt.datetime(2026, 11, 29, 20, 0, 0)
+        assert as_utc(local.isoformat()) == local.astimezone(dt.timezone.utc).replace(tzinfo=None)
+        assert as_utc("2026-11-30T01:00:00+00:00") == dt.datetime(2026, 11, 30, 1, 0, 0)
+        con = db()
+        assert not con.execute("SELECT 1 FROM assets WHERE made_at NOT LIKE '%+%'").fetchone()
+        # The same decision written down on two machines is one decision.
+        import marketing_strategy as strategy
+        v = strategy.version(con)
+        for at in ("2026-11-29T10:00:00", "2026-11-29T15:00:00"):
+            con.execute("INSERT INTO decisions (at, variable, old, new, reason, uid) VALUES "
+                        "(?, 'caption', 'detail', 'short', 'by instruction', ?)",
+                        (at, decision_uid("caption", "detail", "short", "by instruction")))
+        same_decisions(con)
+        con.commit()
+        assert strategy.version(con) == v + 1
+        assert con.execute("SELECT COUNT(*) FROM decisions WHERE reason = 'by instruction'"
+                           ).fetchone()[0] == 2       # both kept, one marked as the copy
+        con.close()
         (HOME / "config.json").write_text("{not json", encoding="utf-8")
         assert config()["production"]["max_videos_per_day"] == 2
         (HOME / "config.json").unlink()
@@ -1379,8 +1584,10 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     for name in ("backfill", "captions", "list", "pull", "selftest", "health", "renew",
-                 "unmatched", "backup", "schedule", "push", "claims"):
+                 "unmatched", "backup", "schedule", "claims"):
         sub.add_parser(name)
+    p = sub.add_parser("push")
+    p.add_argument("--all", action="store_true", help="send everything, not only what is new")
     p = sub.add_parser("config")
     p.add_argument("action", nargs="?", choices=["show", "set"], default="show")
     p.add_argument("key", nargs="?")
@@ -1406,9 +1613,9 @@ def main():
         if server():
             print(remote("POST", "link", {"asset": a.asset, "url": a.url})["said"])
         else:
-            link(a.asset, a.url)
+            print(link(a.asset, a.url))
     elif a.cmd == "push":
-        push()
+        push(everything=getattr(a, "all", False))
     elif a.cmd == "config":
         if a.action == "set":
             if server():

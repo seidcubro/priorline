@@ -61,6 +61,12 @@ def unfit(mp4) -> str | None:
         return None
 
 
+def belongs(mp4) -> tuple[str, ...]:
+    """The files that are one video: itself, its caption and its script."""
+    stem = Path(mp4).stem
+    return (f"{stem}.mp4", f"{stem}-caption.txt", f"{stem}.txt")
+
+
 def hold(mp4, why: str) -> int:
     """Take a video that is already in the outbox back out of it, into a
     folder called HELD beside it, with a note saying why. Nothing is deleted."""
@@ -71,10 +77,14 @@ def hold(mp4, why: str) -> int:
     src = box / mp4.parent.name
     held = box / "HELD - do not post" / mp4.parent.name
     n = 0
-    for f in src.glob(mp4.stem + "*") if src.exists() else []:
-        held.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(f), str(held / f.name))
-        n += 1
+    # Its own three files and nothing else. Matching on how the name starts
+    # took video-receipt-chiefs-bills out with video-receipt.
+    for name in belongs(mp4):
+        f = src / name
+        if f.is_file():
+            held.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(f), str(held / f.name))
+            n += 1
     if n:
         (held / (mp4.stem + "-WHY.txt")).write_text(why + "\n", encoding="utf-8")
     return n
@@ -99,7 +109,7 @@ def send(folder) -> int:
             print(f"  held back: {stem_}.mp4 ({why})")
             hold(folder / f"{stem_}.mp4", why)
         for f in sorted(folder.iterdir()):
-            if any(f.stem.startswith(k) for k in held):
+            if any(f.name in belongs(folder / f"{k}.mp4") for k in held):
                 continue
             # The words to read over a video are for building it, not posting it.
             # The caption written for each video is for posting and does go.
@@ -116,6 +126,31 @@ def send(folder) -> int:
     except OSError as err:
         print(f"  could not copy to the outbox at {box}: {err}")
         return 0
+
+
+def selftest(tmp) -> None:
+    """Holding one video takes its own three files and leaves its neighbour."""
+    tmp = Path(tmp)
+    os.environ["PRIORLINE_OUTBOX"] = str(tmp / "box")
+    folder = tmp / "2026-11-26-receipt"
+    folder.mkdir()
+    bad = "This was one of our elite picks, and those have been right 58 percent of the time."
+    for stem, said in (("video-receipt", bad), ("video-receipt-chiefs-bills", "Two picks.")):
+        (folder / f"{stem}.mp4").write_bytes(b"x")
+        (folder / f"{stem}.txt").write_text(said, encoding="utf-8")
+        (folder / f"{stem}-caption.txt").write_text("caption", encoding="utf-8")
+    box = tmp / "box" / folder.name
+    box.mkdir(parents=True)
+    for f in folder.iterdir():
+        shutil.copy2(f, box / f.name)
+    send(folder)
+    left = sorted(f.name for f in box.iterdir())
+    assert "video-receipt-chiefs-bills.mp4" in left and "video-receipt-chiefs-bills-caption.txt" in left
+    assert not any(n.startswith(("video-receipt.", "video-receipt-caption")) for n in left), left
+    held = sorted(f.name for f in (tmp / "box" / "HELD - do not post" / folder.name).iterdir())
+    assert "video-receipt.mp4" in held and "video-receipt-caption.txt" in held
+    assert not any("chiefs" in h for h in held), held
+    del os.environ["PRIORLINE_OUTBOX"]
 
 
 if __name__ == "__main__":

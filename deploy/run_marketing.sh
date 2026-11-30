@@ -13,6 +13,15 @@ cd "${REPO:-/opt/priorline}"
 LOCK="${MARKETING_LOCK:-/var/lock/priorline-marketing.lock}"
 BUSY=75
 
+# The work runs inside the API container. If that is down, this has nothing to
+# run in, and the API's own health check is what should say so: without this
+# an outage paged once for the API and then again every hour from here.
+if ! docker compose -f deploy/docker-compose.prod.yml ps --status running --services 2>/dev/null \
+     | grep -qx api; then
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] marketing skipped: the api container is not running"
+    exit 0
+fi
+
 set +e
 /usr/bin/flock -n -E "$BUSY" "$LOCK" \
     docker compose -f deploy/docker-compose.prod.yml exec -T api \

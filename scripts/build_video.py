@@ -899,12 +899,16 @@ def rules(p):
                            f"scramble. His usual game lands at about {share} percent of it, "
                            "and the line sits near the average."})
     if p["market_code"] == "pass_td" and (p.get("chance") or 0) >= 0.60:
-        out.append({"kind": "count", "kicker": "WHEN WE'RE THIS SURE", "value": 65, "places": 0,
-                    "suffix": "%", "label": "OF THESE HAVE COME IN",
-                    "sub": "231 TOUCHDOWN PICKS, TWO SEASONS",
-                    "say": f"We gave this one a {100 * p['chance']:.0f} percent chance. Touchdown "
-                           "picks we rate at 60 or better have come in 65 percent of the time, "
-                           "on 231 picks over two seasons."})
+        # Only the chance, which is ours to state. This used to add that such
+        # picks "have come in 65 percent of the time", with no word of what
+        # their prices needed, and replayed over this season they needed 64.5
+        # to hit 65.9. That is level with the price, and a rate said alone
+        # sounds like an edge. Until the graded figure and its needed rate are
+        # served together, the rate is not said.
+        out.append({"kind": "count", "kicker": "HOW SURE WE ARE", "value": 100 * p["chance"],
+                    "places": 0, "suffix": "%", "label": "THE CHANCE WE GIVE IT",
+                    "sub": "OUR MODEL'S OWN NUMBER",
+                    "say": f"We gave this one a {100 * p['chance']:.0f} percent chance."})
     return out
 
 
@@ -1796,6 +1800,8 @@ def called_videos(a, own, missed=False):
         whole record as lab/training/pull_record.py last wrote it."""
         if pid:
             hist = bp.get(a.api, f"players/{pid}/edge_history", limit=40)["history"]
+            if not hist:
+                raise SystemExit(f"no graded pick on file for {name} (player {pid})")
             one = pd.DataFrame(hist)
             one["player"], one["player_id"] = name, int(pid)
             one["game_date"] = pd.to_datetime(one["game_date"])

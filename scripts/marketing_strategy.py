@@ -72,7 +72,7 @@ EXPERIMENTS = [
      "metric": "watched",
      "hypothesis": "A cut of about 30 seconds is watched through more often than one of "
                    "about 55 and loses nothing in interactions per person reached."},
-    {"variable": "caption", "arms": ["detail", "short", "question"], "formats": None,
+    {"variable": "caption", "arms": ["short", "detail", "question"], "formats": None,
      "metric": "engaged",
      "hypothesis": "A short caption or one that opens on a question draws more likes, "
                    "comments, shares and saves per person reached than the full breakdown."},
@@ -131,12 +131,15 @@ def seed(con):
                         "formats, measure, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                         (intel.stamp(), e["variable"], *vals, e["metric"],
                          e.get("status", "open")))
-        elif row["metric"] is None or (e.get("status") == "watching"
-                                       and row["arms"] != vals[0]):
+        elif row["metric"] is None or (row["arms"] != vals[0] and row["status"] != "closed"
+                                       and e["variable"] in ("format", "caption")):
             # A row from before experiments were assigned and measured.
+            # The list of versions is brought up to date; where the experiment
+            # stands in the line is left as it is.
             con.execute("UPDATE experiments SET arms = ?, hypothesis = ?, metric = ?, "
                         "formats = ?, measure = ?, status = ? WHERE id = ?",
-                        (*vals, e["metric"], e.get("status", "open"), row["id"]))
+                        (*vals, e["metric"], e.get("status") or (
+                            row["status"] if row["metric"] is not None else "open"), row["id"]))
     set_ = {r["variable"] for r in con.execute("SELECT variable FROM defaults")}
     for variable, arm in DEFAULTS.items():
         if variable not in set_:
@@ -321,6 +324,8 @@ def record(fresh=False):
     """This season's elite record under today's rules, as the site shows it.
     Read from the public API and kept for half a day."""
     f = CACHE / "replay.json"
+    if intel.OFFLINE[0]:
+        return None
     try:
         if not fresh and f.exists():
             kept = json.loads(f.read_text(encoding="utf-8"))
@@ -566,9 +571,10 @@ def decide(variable, arm, why):
         raise SystemExit(f"{arm} is not one of {e['arms']}")
     old = con.execute("SELECT arm FROM defaults WHERE variable = ?", (variable,)).fetchone()["arm"]
     read = evaluate(con, e)
-    con.execute("INSERT INTO decisions (at, variable, old, new, reason, evidence) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                (intel.stamp(), variable, old, arm, why, json.dumps(read, default=str)))
+    con.execute("INSERT INTO decisions (at, variable, old, new, reason, evidence, uid) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (intel.stamp(), variable, old, arm, why, json.dumps(read, default=str),
+                 intel.decision_uid(variable, old, arm, why)))
     con.execute("UPDATE defaults SET arm = ?, since = ? WHERE variable = ?",
                 (arm, intel.stamp(), variable))
     con.execute("UPDATE experiments SET status = 'closed', closed = ?, verdict = ? WHERE id = ?",
@@ -685,19 +691,25 @@ LABEL = {"watched": "share of the video watched", "watch_seconds": "seconds watc
 
 def posts(con, age=AGE):
     """Every post tied to a video, with its numbers at one age. `age` None is
-    the latest reading whatever its age, for looking and never for comparing."""
+    the latest reading whatever its age, for looking and never for comparing.
+
+    Readings are found by the post's own id. They were found by the id kept
+    on the video, which is empty after a record is restored or moved, and then
+    every tied post came back with no numbers at all."""
     out = []
-    for a in con.execute("SELECT a.*, m.kind AS media_kind FROM assets a JOIN media m "
+    for a in con.execute("SELECT a.*, m.kind AS media_kind, m.media_id AS post_id, "
+                         "m.posted_at AS post_at FROM assets a JOIN media m "
                          "ON m.asset_id = a.id").fetchall():
         if age is None:
             s = con.execute("SELECT * FROM snapshots WHERE media_id = ? ORDER BY taken_at DESC",
-                            (a["reel_id"],)).fetchone()
+                            (a["post_id"],)).fetchone()
         else:
             s = con.execute("SELECT * FROM snapshots WHERE media_id = ? AND bucket = ? AND "
-                            "hours_live < ? ORDER BY taken_at", (a["reel_id"], age, LATE if
+                            "hours_live < ? ORDER BY taken_at", (a["post_id"], age, LATE if
                                                                  age == AGE else 1e9)).fetchone()
         if s:
             row = {**dict(s), **{k: a[k] for k in a.keys()}}
+            row["posted_at"] = a["posted_at"] or a["post_at"]
             row["arms"] = {**json.loads(a["arms"] or "{}"), "format": a["format"]}
             out.append(row)
     return out
@@ -774,6 +786,8 @@ def site(days=28):
     set up or does not answer: the report says so and carries on."""
     f = CACHE / "site.json"
     token = os.environ.get("VISITS_TOKEN") or os.environ.get("ADMIN_TOKEN")
+    if intel.OFFLINE[0]:
+        return None
     if not f.exists() and not (intel.ON_SERVER and token):
         return None
     try:
@@ -795,7 +809,7 @@ def voice_used():
     """Characters of voice used and allowed this period, from the voice
     service's own count. The key is read and never shown."""
     f = CACHE / "elevenlabs.key"
-    if not f.exists():
+    if not f.exists() or intel.OFFLINE[0]:
         return None
     try:
         req = urllib.request.Request("https://api.elevenlabs.io/v1/user/subscription",
@@ -896,7 +910,7 @@ def after_decisions(con, d):
             f"to {statistics.fmean(new):.3f} on {len(new)}")
 
 
-def report():
+def report(quiet=False):
     con = intel.db()
     g = gather(con)
     today = dt.date.today().isoformat()
@@ -1047,8 +1061,9 @@ def report():
     REPORTS.mkdir(parents=True, exist_ok=True)
     path = REPORTS / f"{today}.md"
     path.write_text("\n".join(out) + "\n", encoding="utf-8")
-    print("\n".join(out))
-    print(f"\nwritten to {path}")
+    if not quiet:
+        print("\n".join(out))
+        print(f"\nwritten to {path}")
     return path
 
 
@@ -1083,16 +1098,24 @@ padding:1px 6px;margin-right:6px;color:var(--dim)}
 """
 
 
+class Raw(str):
+    """Markup this file wrote itself, which may go into a page as it is.
+    Everything else is escaped. A cell used to be trusted whenever it began
+    with a span tag, wherever it came from, and headlines, captions and a
+    model's notes all pass through here."""
+
+
 def table(head, rows, text_cols=()):
     h = "".join(f"<th{' class=t' if i in text_cols else ''}>{html.escape(str(c))}</th>"
                 for i, c in enumerate(head))
     b = "".join("<tr>" + "".join(
-        f"<td{' class=t' if i in text_cols else ''}>{c if str(c).startswith('<span') else html.escape(str(c))}</td>"
+        f"<td{' class=t' if i in text_cols else ''}>"
+        f"{c if isinstance(c, Raw) else html.escape(str(c))}</td>"
         for i, c in enumerate(r)) + "</tr>" for r in rows)
     return f"<div class=wrap><table><tr>{h}</tr>{b}</table></div>"
 
 
-def dashboard():
+def dashboard(quiet=False):
     con = intel.db()
     g = gather(con)
     esc = html.escape
@@ -1171,7 +1194,8 @@ def dashboard():
                      (r["posted_at"] or "")[:10], f"{r['seconds'] or 0:.0f}s",
                      f"{(r['hours_live'] or 0) / 24:.0f}d", f"{r['reach'] or 0:.0f}",
                      f"{r['views'] or 0:.0f}",
-                     f"<span class=bar style='width:{min(share, 1) * 80:.0f}px'></span>{share:.0%}",
+                     Raw(f"<span class=bar style='width:{min(share, 1) * 80:.0f}px'></span>"
+                         f"{share:.0%}"),
                      f"{metric(r, 'watch_seconds') or 0:.1f}s", pct(metric(r, "engaged"), 1),
                      " ".join(f"{k}={v}" for k, v in r["arms"].items() if k != "format")])
     out.append(table(["Video", "Format", "Posted", "Length", "Age", "Reached", "Views",
@@ -1235,8 +1259,11 @@ def dashboard():
         out.append(f"<details {'open' if cat in ('validated', 'preliminary') else ''}><summary>"
                    f"<b>{cat}</b> ({len(rows)})</summary>")
         for f in rows:
-            link = (f" <a href='{esc(f['url'])}'>{esc(f['source'] or 'source')}</a>"
-                    if f["url"] else (f" ({esc(f['source'])})" if f["source"] else ""))
+            # Only a web address becomes a link. Anything else is shown as text.
+            safe = str(f["url"] or "").startswith(("https://", "http://"))
+            link = (f" <a href='{esc(f['url'])}' rel='noreferrer noopener'>"
+                    f"{esc(f['source'] or 'source')}</a>"
+                    if safe else (f" ({esc(f['source'])})" if f["source"] else ""))
             out.append(f"<p><span class=tag>{esc(f['area'] or '')}</span>{esc(f['statement'])}"
                        f"{link}<br><span class=dim>{esc(f['confidence'] or '')}"
                        + (f". To test: {esc(f['hypothesis'])}" if f["hypothesis"] else "")
@@ -1308,7 +1335,8 @@ def dashboard():
             shutil.copy2(path, keep / path.name)
     except Exception:   # noqa: BLE001
         pass
-    print(f"written to {path}")
+    if not quiet:
+        print(f"written to {path}")
     return path
 
 
@@ -1400,6 +1428,41 @@ def selftest(tmp):
     c3.close()
     report()
     dashboard()
+    # Text from outside is shown, never run. A caption, a headline and a
+    # finding that all try to be markup come out as the characters they are.
+    con = intel.db()
+    bad = "<span onmouseover=alert(1)>x</span><script>alert(2)</script>"
+    con.execute("INSERT INTO media (media_id, kind, posted_at, caption, first_seen) VALUES "
+                "('evil', 'REELS', ?, ?, ?)", (intel.stamp(), bad, intel.stamp()))
+    learn(con, bad + " finding", "external", "hooks", source=bad, url="javascript:alert(3)")
+    con.commit()
+    con.close()
+    page = dashboard(quiet=True).read_text(encoding="utf-8")
+    assert "<script>alert(2)</script>" not in page and "<span onmouseover" not in page
+    assert "&lt;script&gt;alert(2)" in page and "href='javascript:" not in page
+    assert "<span class=bar" in table(["a"], [[Raw("<span class=bar></span>1%")]])
+    assert "&lt;span" in table(["a"], [["<span class=bar></span>"]])
+    # A post tied to a video whose own reel id is empty, as after a restore,
+    # still has its numbers.
+    con = intel.db()
+    posted = intel.stamp(intel.now() - dt.timedelta(days=2))
+    con.execute("INSERT INTO assets (id, format, arms, made_at, path, seconds) VALUES "
+                "('R1', 'pick', '{}', ?, 'x/2026-01-01-r/video-r.mp4', 60)", (posted,))
+    con.execute("INSERT INTO media (media_id, kind, posted_at, asset_id, first_seen) VALUES "
+                "('RM1', 'REELS', ?, 'R1', ?)", (posted, posted))
+    intel.snapshot(con, "RM1", "R1", posted, {"reach": 30, "avg_watch_seconds": 9}, "t",
+                   dt.datetime.fromisoformat(posted) + dt.timedelta(hours=25))
+    con.commit()
+    got = [r for r in posts(con) if r["id"] == "R1"]
+    assert len(got) == 1 and got[0]["reach"] == 30 and got[0]["posted_at"] == posted
+    # The caption test is measured against the caption in use today.
+    cap = con.execute("SELECT arms FROM experiments WHERE variable = 'caption'").fetchone()[0]
+    assert json.loads(cap)[0] == DEFAULTS["caption"]
+    con.execute("DELETE FROM assets WHERE id = 'R1'")
+    con.execute("DELETE FROM media WHERE media_id IN ('RM1', 'evil')")
+    con.execute("DELETE FROM snapshots WHERE media_id = 'RM1'")
+    con.commit()
+    con.close()
     # The loop. Sixteen posts each way over five days, one way clearly better.
     con = intel.db()
     con.execute("DELETE FROM assets WHERE id LIKE 't%'")

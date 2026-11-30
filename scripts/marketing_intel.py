@@ -264,10 +264,22 @@ def push(quiet=False):
         return 0
     con = db()
     rows = [{c: a[c] for c in ASSET_COLS} for a in con.execute("SELECT * FROM assets")]
+    tied = [(a["id"], a["reel_url"]) for a in con.execute(
+        "SELECT id, reel_url FROM assets WHERE reel_url IS NOT NULL")]
+    keys = ("statement", "category", "area", "evidence", "confidence", "source", "url",
+            "collected", "limitations", "relevance", "hypothesis")
+    known = [{k: r[k] for k in keys if r[k] is not None}
+             for r in con.execute("SELECT * FROM findings")]
     con.close()
     got = remote("POST", "assets", {"assets": rows})
+    # What is known, and which reel is which video, go up too. Both are safe
+    # to send again: a finding is matched on its words, a tie on the reel.
+    remote("POST", "findings", {"findings": known})
+    for aid, url in tied:
+        remote("POST", "link", {"asset": aid, "url": url})
     if not quiet:
-        print(f"{got['stored']} video(s) on the server's record")
+        print(f"{got['stored']} video(s), {len(known)} finding(s) and {len(tied)} reel tie(s) "
+              "on the server's record")
     return got["stored"]
 
 

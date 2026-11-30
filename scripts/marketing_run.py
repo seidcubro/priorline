@@ -22,17 +22,22 @@ import sys
 
 import marketing_content as content
 import marketing_intel as intel
+import marketing_produce as produce
+import marketing_research as research
 import marketing_strategy as strategy
 
 # A piece, and how many hours must pass before it runs again.
-DUE = {"collect": 0, "dashboard": 0, "board": 20, "trends": 20, "plan": 20, "backup": 20,
-       "report": 24 * 6.5}
+DUE = {"collect": 0, "dashboard": 0, "queue": 0, "board": 20, "trends": 20, "angles": 20,
+       "plan": 20, "learn": 20, "backup": 20, "reading": 24 * 6.5, "report": 24 * 6.5}
 
 
 def due(con, name, everything):
     if everything or DUE[name] == 0:
         return True
-    last = con.execute("SELECT MAX(ended) m FROM jobs WHERE name = ? AND ok = 1",
+    # A piece that only said it was skipped (no key, over budget, switched
+    # off) has not been done, and is tried again next hour.
+    last = con.execute("SELECT MAX(ended) m FROM jobs WHERE name = ? AND ok = 1 AND "
+                       "COALESCE(note, '') NOT LIKE 'skipped%' AND COALESCE(note, '') != 'off'",
                        (name,)).fetchone()["m"]
     if not last:
         return True
@@ -98,7 +103,27 @@ def backup():
     return str(intel.backup(quiet=True).name)
 
 
-STEPS = [("collect", collect), ("board", board), ("trends", trends), ("plan", plan),
+def angles():
+    return research.daily(research.db())
+
+
+def reading():
+    return research.weekly(research.db())
+
+
+def learn():
+    return strategy.adapt()
+
+
+def queue():
+    return produce.fill(produce.db())
+
+
+# In the order one feeds the next: what was posted, what the board says, who is
+# being talked about and why, what is known, what follows from the numbers,
+# what to make, and what to put in the line for my machine.
+STEPS = [("collect", collect), ("board", board), ("trends", trends), ("angles", angles),
+         ("reading", reading), ("learn", learn), ("plan", plan), ("queue", queue),
          ("report", report), ("backup", backup), ("dashboard", dashboard)]
 
 
@@ -109,8 +134,8 @@ def status():
         if not r:
             print(f"{name:<10} never run")
             continue
-        print(f"{name:<10} {'ok    ' if r['ok'] else 'FAILED'} {r['ended'] or 'running'}  "
-              f"{r['note'] or ''}")
+        how = "ok    " if r["ok"] else "FAILED" if r["ended"] else "cut off"
+        print(f"{name:<10} {how} {r['ended'] or 'started ' + r['started']}  {r['note'] or ''}")
 
 
 def main():

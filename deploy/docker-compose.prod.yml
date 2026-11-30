@@ -75,6 +75,9 @@ services:
       MARKETING_TOKEN: ${MARKETING_TOKEN:-}
       PRIORLINE_MARKETING: /marketing
       MARKETING_SCRIPTS: /opt/scripts
+      # For the marketing's reading of the public web. Unset, that one job
+      # says it has no key and everything else runs as before.
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
       WEB_ORIGINS: ${WEB_ORIGINS:?set WEB_ORIGINS to the Vercel origin}
       WEB_ORIGIN_REGEX: ${WEB_ORIGIN_REGEX:-}
       # Caddy terminates the connection, so the client address arrives in

@@ -999,6 +999,64 @@ def script(p, occasion, handle, season, arms=None):
     parts.append(("end", None, END))
     if arms.get("length") == "short":
         parts = shortened(parts)
+    if arms.get("seconds"):
+        parts = fitted(parts, float(arms["seconds"]))
+    return parts
+
+
+SPOKEN = 13.0        # characters a second, about, at the voice's pace
+
+
+def fitted(parts, seconds):
+    """Cut a script down toward a length in seconds, least important first.
+
+    What goes, in order: his last ten when it is only colour, the weather when
+    it is not the case against, then the numbers from the last back to the
+    second, then the long sign-off for the short one. What never goes: the
+    opening, the first number, the case against, and the pick. So a video
+    asked to be shorter than those four can be is as short as they allow.
+    """
+    def long(ps):
+        return sum(len(s) for _, _, s in ps) / SPOKEN + 0.5 * len(ps)
+    parts = list(parts)
+    against = ("The case against", "One thing against", "Straight up")
+
+    def drop(test):
+        for i in range(len(parts) - 2, 0, -1):
+            if long(parts) <= seconds:
+                return
+            kind, _, say = parts[i]
+            if kind != "pick" and not say.startswith(against) and test(i, kind, say):
+                del parts[i]
+    drop(lambda i, k, s: k == "ten")
+    drop(lambda i, k, s: k == "weather")
+    firsts = [i for i, (k, _, s) in enumerate(parts) if k in ("count", "league", "split")
+              and not s.startswith(against)]
+    keep = firsts[0] if firsts else None
+    drop(lambda i, k, s: k in ("count", "league", "split") and i != keep)
+    if long(parts) > seconds and parts[-1][0] == "end":
+        parts[-1] = ("end", None, END_SHORT)
+    # Still too long: say less in each part that is left. A number keeps its
+    # first sentence, the case against keeps the number and loses the wave of
+    # the hand after it, and the opening loses its invitation.
+    for i in range(1, len(parts) - 1):
+        if long(parts) <= seconds:
+            break
+        kind, data, say = parts[i]
+        bits = strategy.sentences(say)
+        if kind == "pick":
+            continue
+        if say.startswith(against):
+            bits = [s for s in bits if not s.startswith(("We still like", "That's "))]
+            parts[i] = (kind, data, " ".join(bits[:2]))
+        else:
+            lead = bits[0] if bits[0] in ("First up.", "Now, why.") else ""
+            body = bits[1:] if lead else bits
+            parts[i] = (kind, data, " ".join(([lead] if lead else []) + body[:1]))
+    if long(parts) > seconds:
+        kind, data, say = parts[0]
+        parts[0] = (kind, data, say.replace(" Let's break it down.", "")
+                    .replace(" Here's the case.", "").replace(" Here's why.", ""))
     return parts
 
 
@@ -1730,18 +1788,34 @@ def called_videos(a, own, missed=False):
     that came in, with the other elite picks from its game shown beside it.
     --missed takes the same list and makes the video for a pick that lost."""
     import pandas as pd
-    f = MODEL / "record.pkl"
-    if not f.exists():
-        raise SystemExit("run lab/training/pull_record.py first: it writes the graded record")
-    rec = pd.read_pickle(f)
-    rec["game_date"] = pd.to_datetime(rec["game_date"])
+    whole = [None]
+
+    def record_for(name, pid):
+        """The graded picks to look in. With the player's id, his own from the
+        public record, so nothing has to be pulled first. Without it, the
+        whole record as lab/training/pull_record.py last wrote it."""
+        if pid:
+            hist = bp.get(a.api, f"players/{pid}/edge_history", limit=40)["history"]
+            one = pd.DataFrame(hist)
+            one["player"], one["player_id"] = name, int(pid)
+            one["game_date"] = pd.to_datetime(one["game_date"])
+            return one[one["hit"].notna()], False
+        if whole[0] is None:
+            f = MODEL / "record.pkl"
+            if not f.exists():
+                raise SystemExit("give the player's id as Name:market:id, or run "
+                                 "lab/training/pull_record.py first for the whole record")
+            whole[0] = pd.read_pickle(f)
+            whole[0]["game_date"] = pd.to_datetime(whole[0]["game_date"])
+        return whole[0], True
     since = pd.Timestamp(a.since)
     rate = elite_rate(a.api)
     out = Path(a.folder)
     out.mkdir(parents=True, exist_ok=True)
     r = bp.record(a.api)
     for want in (a.missed if missed else a.called).split(","):
-        name, _, market = want.strip().partition(":")
+        name, market, pid = (want.strip().split(":") + ["", ""])[:3]
+        rec, has_others = record_for(name.strip(), pid.strip())
         p = past_pick(a.api, rec, name.strip(), market.strip(), since)
         season = p["last_season"] or since.year
         slug = re.sub(r"[^a-z0-9]+", "-", p["player_name"].lower()).strip("-")
@@ -1758,9 +1832,11 @@ def called_videos(a, own, missed=False):
         if not p["hit"]:
             print(f"  {p['player_name']} did not come in; this video is for picks that did")
             continue
+        # The other elite picks of that game need the whole record. With one
+        # player's alone there are none to show, and none are claimed.
         same = rec[(rec["game_date"] == p["kickoff"][:10]) & (rec["edge_tier"] == "elite")
                    & (rec["home_team"].str.endswith(p["game"].split(" at ")[-1]))
-                   & (rec["player"] != p["player_name"])]
+                   & (rec["player"] != p["player_name"])] if has_others else rec.iloc[0:0]
         same = same.sort_values("hit").drop_duplicates("player")
         others = [{"player_name": o.player, "market_code": o.market_code,
                    "side": o.recommended_side, "line": float(o.line),
@@ -1929,7 +2005,13 @@ def best_video(a, folder, own, data):
 CARDS = {"stat": ("THE NUMBER", "be known for numbers, not only picks",
                   "One number from this week."),
          "lesson": ("HOW IT WORKS", "teach one idea the record depends on", None),
-         "product": ("ON THE SITE", "show what is on the site", None)}
+         "product": ("ON THE SITE", "show what is on the site", None),
+         "versus": ("THE RUN OR THE NUMBER", "show where our number disagrees with the "
+                    "obvious read", None),
+         "compare": ("SIDE BY SIDE", "show two of our numbers against each other", None),
+         "weekly": ("THE WEEK, GRADED", "report the week as it was", None),
+         "model": ("INSIDE THE MODEL", "say how the model works, plainly", None),
+         "update": ("WHAT CHANGED", "say what changed in the model and why", None)}
 
 
 def card_video(a, folder, own):
@@ -2090,6 +2172,8 @@ def main():
     ap.add_argument("--best", action="store_true",
                     help="one reel of every pick in the folder, a reason each")
     ap.add_argument("--no-voice", action="store_true")
+    ap.add_argument("--seconds", type=float, help="aim a pick video at about this many "
+                    "seconds: the least important parts go first, the case against never")
     ap.add_argument("--arms", help="set a version by hand instead of taking the one the "
                     "experiments give, e.g. \"hook=number first,length=short\"")
     ap.add_argument("--no-photos", action="store_true")
@@ -2154,6 +2238,8 @@ def main():
         slug = re.sub(r"[^a-z0-9]+", "-", p["player_name"].lower()).strip("-")
         path = folder / f"video-{i:02d}-{slug}.mp4"
         forced = dict(x.strip().split("=", 1) for x in (a.arms or "").split(",") if "=" in x)
+        if a.seconds:
+            forced["seconds"] = a.seconds
         todo = strategy.plan("pick", forced)
         strategy.show_plan(todo)
         p["_plan"] = {"why": todo["why"], "known": [k["id"] for k in todo["known"]]}

@@ -32,6 +32,8 @@ the same video twice changes nothing.
 | `scripts/marketing_intel.py` | the record, Instagram, matching a reel to its video, tokens, backups |
 | `scripts/marketing_strategy.py` | experiments, captions, the knowledge base, the report, the dashboard |
 | `scripts/marketing_content.py` | who is being talked about, yesterday's board graded, what to make today |
+| `scripts/marketing_research.py` | the daily and weekly reading of the market, through the Claude API, with a spending ledger |
+| `scripts/marketing_produce.py` | the production queue on the server and the worker on my machine |
 | `scripts/marketing_run.py` | the hourly clock on the server |
 | `services/api/app/routes/marketing.py` | the door between my machine and the record |
 | `services/api/app/routes/visits.py`, `apps/web/src/lib/visits.ts` | counting visits |
@@ -58,15 +60,24 @@ down to `PriorLine Marketing Record` on Drive.
 `marketing_run.py` does whatever is due and writes each piece in the `jobs`
 table with how it went.
 
+In this order, because each feeds the next:
+
 | Piece | How often | What it does |
 |---|---|---|
 | collect | every hour | every post on the account, its numbers if it has reached a new age |
-| dashboard | every hour | writes `reports/dashboard.html` |
 | board | daily | remembers today's elite and strong picks, grades the ones that have been played |
 | trends | daily | Sleeper adds and drops, Wikipedia page views, ESPN headlines |
+| angles | daily | a cheap model reads the trends beside the board and says which subjects have a reason today |
+| reading | weekly | a stronger model searches the public web and writes findings with their sources |
+| learn | daily | reads every open experiment and changes how videos are made only if the bar is cleared |
 | plan | daily | ranks what could be made, keeps the top eight |
-| backup | daily | a dated copy of the record, fourteen kept |
+| queue | every hour | puts the day's videos in line for my machine, inside the budget |
 | report | weekly | `reports/YYYY-MM-DD.md` |
+| backup | daily | a dated copy of the record, fourteen kept |
+| dashboard | every hour | writes `reports/dashboard.html` |
+
+A piece that says it was skipped (no key, over budget, switched off) is not
+counted as done and is tried again the next hour.
 
 Two runs cannot overlap: the second leaves at once. A run stopped half way
 loses nothing, because a piece is only marked done when it is done. A piece
@@ -172,8 +183,14 @@ minds. They say nothing about what anyone watched.
 | receipt | `--receipt` | about 65s |
 | best | `--best` | about 70s |
 | stat | `--card stat --say "..."` | about 12s |
-| lesson | `--card lesson --say "..." --title "..."` | about 20s |
-| product | `--card product --say "..." --title "..."` | about 20s |
+| lesson, product, model, update | `--card <kind> --say "..." --title "..."` | about 20s |
+| versus (his recent run against our number) | `--card versus ...` | about 17s |
+| compare (two players, one market) | `--card compare ...` | about 20s |
+| weekly (the week's elite picks, graded) | `--card weekly ...` | about 25s |
+
+`--seconds N` aims a pick video at a length. The least important parts go
+first and sentences are trimmed after that. The opening, the first number, the
+case against and the pick always stay, which puts the floor near 30 seconds.
 
 ## What a caption and a video may say
 
@@ -234,17 +251,145 @@ short-line carries lift. Each needs something that was not kept for earlier
 weeks. Until they are replayed properly, the figure is the ranking rule's
 record and says nothing about those two.
 
+## Reading the market
+
+`marketing_research.py` runs on the server and needs `ANTHROPIC_API_KEY` in
+`/etc/priorline/env`. Without it both jobs say so and everything else carries
+on.
+
+- **Each morning** `claude-haiku-5-5` is given the board, the fantasy adds and
+  drops, the look-ups and the headlines, and asked for at most five subjects
+  with a reason a fan would stop today. A subject is kept only if the name is
+  really on the board or in the trend rows. What is kept sits beside the trend
+  counts, where the plan already looks, and shows up in a subject's reason as
+  "this morning's read".
+- **Each week** `claude-opus-5-5` searches the public web against the standing
+  questions and reports findings. A finding is kept only if it cites a page
+  the search returned in that same run and fills in its evidence, its limits
+  and its confidence. The rest are dropped and counted.
+
+What it writes goes in the `external` drawer and stays there. A finding may
+say which format it bears on and which way; the plan then moves that format by
+two hundredths of a point at most, against a tenth for something measured on
+our own account. Reading can nudge. It cannot outvote the board.
+
+Every call is priced from the tokens it reports and written to the `spend`
+table. A call that would take the day or the month past its limit is not made.
+The limits are `research.max_spend_per_day` and `research.max_spend_per_month`.
+
+Neither job has been run against the live API from here: the tests use a
+stand-in. The first real run is the proof. Look for `angles` and `reading` in
+`sh deploy/run_marketing.sh --status`.
+
+## Making videos without being asked
+
+The server keeps a queue. Each hour it takes the day's plan in order and
+queues what the settings allow and the budget covers. My machine takes from
+the queue whenever its hourly task runs, renders, checks the result and puts
+it in the Drive outbox. Posting is still by hand.
+
+Rendering stays on my machine on purpose. A video is 1,800 full-size frames
+drawn one at a time; the server is a small shared box that retrains every
+model on Tuesday and rebuilds the board every hour. The beat, the fonts and
+the photograph cache are also only on my machine. The queue is what makes
+that safe: it lives on the server, so nothing is lost while my machine is
+off, a video taken and not finished within three hours goes back in line, and
+one that fails twice is marked failed and shown on the dashboard.
+
+Before a video reaches the outbox it is checked: it exists, it runs between 6
+and 90 seconds, it has a caption with the 21+ line and without `I` or an
+exclamation mark, its script is kept beside it, it does not quote the elite
+rate without its sample and what the prices needed, and it uses none of the
+words the rules forbid. One that fails is moved to `HELD - do not post` with
+a note saying why. The same check runs on anything sent to the outbox by
+hand.
+
+My machine needs `marketing/.cache/produce.json`:
+`{"engine": "eleven", "music": "<path to the beat>"}`.
+
+## Settings
+
+`python scripts/marketing_intel.py config` shows them. To change one:
+`python scripts/marketing_intel.py config set production.max_videos_per_day 3`.
+A key that does not exist is refused, so a typo cannot quietly turn a limit
+off. They live in `config.json` beside the record on the server.
+
+| Setting | Starts at | What it does |
+|---|---|---|
+| `stop` | false | ends research, the queue and rendering at once |
+| `auto_decide` | true | lets a settled experiment change how videos are made |
+| `production.on` | true | the queue and rendering |
+| `production.max_videos_per_day` | 2 | |
+| `production.max_spend_per_day` | 1.00 | dollars of voice, estimated |
+| `production.max_spend_per_month` | 15.00 | |
+| `production.voice_dollars_per_1000_chars` | 0.30 | the estimate the ledger uses; set it to what the voice plan charges |
+| `production.voice_providers` | eleven | a machine set to another voice does not render |
+| `production.render_hours` | 8, 23 | my machine's own clock |
+| `production.min_score` | 0.55 | nothing ranked lower is queued |
+| `production.formats` | all twelve | |
+| `production.experiment_share` | 0.5 | how much of a day may try a version that is not today's way |
+| `research.on` | true | |
+| `research.daily_model`, `research.weekly_model` | haiku, opus | |
+| `research.weekly_searches` | 8 | |
+| `research.max_spend_per_day`, `..._per_month` | 1.00, 8.00 | |
+
+## The record is the server's
+
+`python scripts/marketing_intel.py push` sends everything my machine holds:
+videos, findings, which reel is which video, and the history (every post,
+every reading, the follower counts, the decisions). It prints the counts on
+both sides afterwards.
+
+Nothing sent can overwrite what the server has. A reading, a post or a
+decision the server already holds is left exactly as it is. A video replaces
+the server's copy only when it has been rendered again since. Sending twice
+adds nothing.
+
+## Whether it learns
+
+The loop is: the plan chooses a subject, the queue gives it a version, my
+machine makes it, I post it, the server reads its numbers at fixed ages, the
+experiment is read at a day old, and `adapt` changes the default only when
+every version has 16 posts, 600 people reached, four different days, and an
+interval on the difference that excludes zero. The change is written down with
+the numbers it was made on, what could still be wrong with them, and how to
+undo it, and the next experiment in line opens.
+
+That whole path is run in the self-test on made-up posts, including the cases
+where it must not change anything: too few posts, no clear gap, and
+`auto_decide` off.
+
+It has not happened for real, and will not for months at this size. Sixteen
+posts a version at about fifteen people a reel is not 600 people. Until then
+the defaults stand, which is what should happen.
+
+## What has been tested, and how
+
+`python scripts/marketing_intel.py selftest` runs all of it on a throwaway
+record, on the server's Python as well as mine. Beyond that:
+
+- The hourly run in a Linux container on a copy of the real record: a clean
+  run, two runs at once (the second leaves), and a run killed part way (the
+  next one carries on).
+- Every route, with the real record's history moved into an empty one: counts
+  match, a second send adds nothing, an older copy does not overwrite.
+- A dead token and a missing token: the job fails by name, the rest runs, and
+  the note appears in the outbox.
+- A backup opened again and counted.
+
+Not tested, because they need the server itself: the systemd timer firing, a
+restart of the real API container, and the two research jobs against the live
+API.
+
 ## What is not built
 
-- **A weekly research pass that reads and judges.** The daily trends are
-  automatic. Reading what other accounts do and writing down what it means
-  needs a person or a language model, and the server has neither. The first
-  pass was done by hand on 29 November 2026; `marketing_strategy.py research`
-  lists the standing questions.
-- **Videos made without me.** The plan gives the command for each. A render
-  spends voice credits, so starting one stays mine.
-- **Formats:** player and matchup comparisons, model against the usual
-  expectation, the weekly report as a video, model updates.
-- **The two newer elite rules in the replay.**
+- **Rendering on the server.** See above for why. The queue is the substitute.
+- **Reading other accounts' posts directly.** Instagram gives no compliant way
+  to. The weekly reading works from what is published about them.
+- **The three lift rules in the replay itself.** `/record/replay` names them
+  as not applied. `lab/training/research_replay_rules.py` measures what two of
+  them would add, read-only. The third cannot be replayed.
+- **A model update video that writes itself.** `--card update --say "..."`
+  makes one; what changed in the model is mine to say.
 - **Profile visits and the retention curve per reel.** Instagram does not
   give them through the API.

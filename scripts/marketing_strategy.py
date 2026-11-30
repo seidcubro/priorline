@@ -471,7 +471,7 @@ def learn(con, statement, category, area, **f):
     assert category in CATEGORIES, category
     row = con.execute("SELECT * FROM findings WHERE statement = ?", (statement,)).fetchone()
     fields = {k: f.get(k) for k in ("evidence", "confidence", "source", "url", "collected",
-                                    "limitations", "relevance", "hypothesis")}
+                                    "limitations", "relevance", "hypothesis", "applies")}
     if row:
         for k, v in {**fields, "category": category, "area": area}.items():
             if v is not None and v != row[k]:
@@ -482,12 +482,12 @@ def learn(con, statement, category, area, **f):
         return row["id"]
     cur = con.execute(
         "INSERT INTO findings (noted, kind, statement, category, area, evidence, confidence, "
-        "source, url, collected, limitations, relevance, hypothesis, updated) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "source, url, collected, limitations, relevance, hypothesis, updated, applies) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (intel.stamp(), category, statement, category, area, fields["evidence"],
          fields["confidence"], fields["source"], fields["url"],
          fields["collected"] or dt.date.today().isoformat(), fields["limitations"],
-         fields["relevance"], fields["hypothesis"], intel.stamp()))
+         fields["relevance"], fields["hypothesis"], intel.stamp(), fields["applies"]))
     return cur.lastrowid
 
 
@@ -587,6 +587,61 @@ def decide(variable, arm, why):
     print(f"{variable} is now {arm} (was {old}). Strategy {version(con)}.")
 
 
+def adapt(con=None):
+    """Let a finished experiment change how videos are made, when and only
+    when the evidence clears a bar well above the one for showing a number.
+
+    The bar: every version has twice the posts and twice the reach needed to
+    be compared at all, was posted on at least four different days, and the
+    interval on the difference does not include zero. Short of all of that the
+    way things are made stays as it is and the experiment keeps running.
+
+    What it decides is written down with the numbers it was decided on, what
+    could still be wrong with them, and how to undo it. With auto_decide off
+    it says what it would have done and changes nothing.
+    """
+    own = con is None
+    con = con or intel.db()
+    said = []
+    for e in con.execute("SELECT * FROM experiments WHERE status = 'open'").fetchall():
+        if e["variable"] not in DEFAULTS:
+            continue
+        r = evaluate(con, e)
+        if not r.get("enough") or not r.get("differences"):
+            said.append(f"{e['variable']}: still collecting")
+            continue
+        thin = [a for a in r["arms"] if a["posts"] < 2 * MIN_ARM or a["reach"] < 2 * MIN_REACH
+                or a["days"] < 4]
+        clear = [d for d in r["differences"] if d["lo"] > 0 or d["hi"] < 0]
+        if thin or not clear:
+            said.append(f"{e['variable']}: compared, not settled")
+            continue
+        d = max(clear, key=lambda d: abs(d["difference"]))
+        winner = d["arm"] if d["difference"] > 0 else d["against"]
+        loser = d["against"] if winner == d["arm"] else d["arm"]
+        arms = {a["arm"]: a for a in r["arms"]}
+        why = (f"{winner} against {loser} on {LABEL[e['metric']]}: {d['relative']:+.0%}, interval "
+               f"{d['lo']:+.3f} to {d['hi']:+.3f}, on {arms[winner]['posts']} and "
+               f"{arms[loser]['posts']} posts read at a day old.")
+        limits = (f"Posts were not randomised across players, games or hours. {winner} went up on "
+                  f"{arms[winner]['days']} days at hours {arms[winner]['hours']}, {loser} on "
+                  f"{arms[loser]['days']} days at hours {arms[loser]['hours']}. One account, one "
+                  "season. Undo with `marketing_strategy.py rollback`.")
+        if not intel.config()["auto_decide"]:
+            said.append(f"{e['variable']}: would change to {winner} ({why}) but auto_decide is off")
+            continue
+        learn(con, f"{e['variable']}: {winner} does better than {loser}.", "validated",
+              "method", evidence=why, limitations=limits, source="own account, experiment",
+              confidence="settled by the rule in adapt(); see the limits",
+              relevance="Videos are made this way from now on.")
+        con.commit()
+        decide(e["variable"], winner, why + " " + limits)
+        said.append(f"{e['variable']}: now {winner}")
+    if own:
+        con.close()
+    return "; ".join(said) or "nothing open"
+
+
 def rollback():
     con = intel.db()
     d = con.execute("SELECT * FROM decisions WHERE undone IS NULL ORDER BY id DESC").fetchone()
@@ -597,6 +652,11 @@ def rollback():
                 (d["old"], intel.stamp(), d["variable"]))
     con.execute("UPDATE experiments SET status = 'open', closed = NULL, verdict = NULL "
                 "WHERE variable = ?", (d["variable"],))
+    # Whatever opened in its place goes back to waiting: one at a time.
+    if d["variable"] in ORDER:
+        for v in ORDER[ORDER.index(d["variable"]) + 1:]:
+            con.execute("UPDATE experiments SET status = 'queued' WHERE variable = ? AND "
+                        "status = 'open'", (v,))
     con.commit()
     export(con)
     print(f"{d['variable']} is back to {d['old']} and its experiment is open again.")
@@ -1198,6 +1258,36 @@ def dashboard():
         rows.append(["voice service, used of allowed", f"{g['voice']['used']:,} of {g['voice']['limit']:,}"])
     rows += [[k.replace("_", " "), v or "not known"] for k, v in g["health"].items()]
     out.append(table(["", ""], rows, (0, 1)))
+    have = {r["name"] for r in con.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    cfg = intel.config()
+    if "queue" in have:
+        out.append("<h2>The production queue</h2>")
+        rows = con.execute("SELECT * FROM queue ORDER BY id DESC LIMIT 20").fetchall()
+        p = cfg["production"]
+        out.append(f"<p class=dim>Up to {p['max_videos_per_day']} a day, "
+                   f"${p['max_spend_per_day']:.2f} a day and ${p['max_spend_per_month']:.2f} a "
+                   f"month on voice, nothing scoring under {p['min_score']}. "
+                   + ("<b>Everything is stopped.</b>" if cfg["stop"] else
+                      "Rendering is off." if not p["on"] else "Rendering is on.") + "</p>")
+        out.append(table(["Day", "Format", "Subject", "State", "Note"],
+                         [[r["day"], r["format"], r["subject"][:80], r["status"], r["note"] or ""]
+                          for r in rows], (1, 2, 3, 4)) if rows else "<p>Nothing queued yet.</p>")
+    if "spend" in have:
+        month = intel.now().strftime("%Y-%m-01")
+        day = intel.now().strftime("%Y-%m-%d")
+        out.append("<h2>Money</h2>")
+        rows = []
+        for kind, limits in (("voice", cfg["production"]), ("research", cfg["research"])):
+            d = con.execute("SELECT COALESCE(SUM(dollars), 0) s FROM spend WHERE kind = ? AND "
+                            "at >= ?", (kind, day)).fetchone()["s"]
+            m = con.execute("SELECT COALESCE(SUM(dollars), 0) s FROM spend WHERE kind = ? AND "
+                            "at >= ?", (kind, month)).fetchone()["s"]
+            rows.append([kind, f"${d:.2f} of ${limits['max_spend_per_day']:.2f}",
+                         f"${m:.2f} of ${limits['max_spend_per_month']:.2f}"])
+        out.append(table(["", "Today", "This month"], rows, (0,)))
+        out.append("<p class=dim>Research is priced from the tokens each call reports. Voice "
+                   "is an estimate from characters spoken; the voice service's own count is "
+                   "under Cost and health.</p>")
     if g["jobs"]:
         out.append("<h2>Scheduled work, <em>last run of each</em></h2>")
         out.append(table(["Job", "Result", "Finished (UTC)", "Said"],
@@ -1310,12 +1400,54 @@ def selftest(tmp):
     c3.close()
     report()
     dashboard()
+    # The loop. Sixteen posts each way over five days, one way clearly better.
+    con = intel.db()
+    con.execute("DELETE FROM assets WHERE id LIKE 't%'")
+    rng = random.Random(4)
+    for n in range(36):
+        arm = "player first" if n % 2 else "number first"
+        aid, mid = f"L{n}", f"LM{n}"
+        posted = intel.stamp(intel.now() - dt.timedelta(days=2 + n % 5, hours=n % 3))
+        con.execute("INSERT INTO assets (id, format, arms, made_at, path, seconds, reel_id, "
+                    "posted_at) VALUES (?, 'pick', ?, ?, ?, 60, ?, ?)",
+                    (aid, json.dumps({"hook": arm}), posted, f"x/2026-01-01-l/video-{n}.mp4",
+                     mid, posted))
+        con.execute("INSERT INTO media (media_id, kind, posted_at, asset_id, first_seen) "
+                    "VALUES (?, 'REELS', ?, ?, ?)", (mid, posted, aid, posted))
+        intel.snapshot(con, mid, aid, posted, {"reach": 40, "avg_watch_seconds": rng.gauss(
+            16 if arm == "number first" else 8, 2)}, "t",
+            dt.datetime.fromisoformat(posted) + dt.timedelta(hours=25))
+    con.commit()
+    assert assign(con, "pick")["hook"] in ("player first", "number first")
+    v1 = version(con)
+    intel.configure("auto_decide", False)
+    assert "auto_decide is off" in adapt(con) and version(con) == v1
+    intel.configure("auto_decide", True)
+    said = adapt(con)
+    assert "hook: now number first" in said, said
+    c4 = intel.db()
+    assert assign(c4, "pick")["hook"] == "number first" and version(c4) == v1 + 1
+    won = c4.execute("SELECT * FROM findings WHERE statement LIKE 'hook: number first%'").fetchone()
+    assert won["category"] == "validated" and "interval" in won["evidence"]
+    # The next thing in line opens by itself, and the change can be undone.
+    assert c4.execute("SELECT status FROM experiments WHERE variable = 'length'").fetchone()[0] == "open"
+    c4.close()
+    rollback()
+    c5 = intel.db()
+    assert c5.execute("SELECT arm FROM defaults WHERE variable = 'hook'").fetchone()[0] == "player first"
+    # Too little, or no clear gap: nothing changes.
+    c5.execute("DELETE FROM snapshots WHERE media_id IN (SELECT media_id FROM media WHERE "
+               "asset_id IN ('L1', 'L3', 'L5', 'L7', 'L9', 'L11', 'L13', 'L15', 'L17', 'L19'))")
+    c5.commit()
+    assert "hook: now" not in adapt(c5)
+    c5.close()
+    con.close()
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for name in ("experiments", "rollback", "research", "report", "dashboard"):
+    for name in ("experiments", "rollback", "research", "report", "dashboard", "adapt"):
         sub.add_parser(name)
     p = sub.add_parser("plan")
     p.add_argument("format")
@@ -1344,6 +1476,8 @@ def main():
         decide(a.variable, a.arm, a.why)
     elif a.cmd == "rollback":
         rollback()
+    elif a.cmd == "adapt":
+        print(adapt())
     elif a.cmd == "research":
         con = intel.db()
         for area, q in QUESTIONS.items():

@@ -1,0 +1,409 @@
+"""Making the day's videos without being asked, inside a budget.
+
+The server decides what is worth making and keeps a queue. My machine, which
+has the fonts, the photographs, the beat and the voice, takes from that queue
+whenever it is on, renders, checks what it made, and puts the finished video
+and its caption in the Drive outbox. Posting is still mine.
+
+    python scripts/marketing_produce.py fill       server: queue today's videos
+    python scripts/marketing_produce.py work       my machine: render what is queued
+    python scripts/marketing_produce.py queue      what is waiting, done and failed
+    python scripts/marketing_produce.py selftest
+
+Why the rendering is not on the server: a video is 1,800 full-size frames drawn
+one at a time, and the server is two shared cores that retrain every model on
+Tuesday and rebuild the board every hour. The beat, the fonts and the cache of
+player photographs are also only on my machine. The queue is the answer to
+that: it is kept on the server, so nothing is lost while my machine is off,
+and a video that was started and never finished goes back in the line.
+
+What it is allowed to do is set in the config (marketing_intel.py config):
+how many a day, how much a day and a month, which formats, the lowest score
+worth making, how much of the day may be given to trying a new version, and a
+stop switch that ends all of it at once.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+import marketing_content as content
+import marketing_intel as intel
+import marketing_research as research
+import marketing_strategy as strategy
+
+CLAIM_HOURS = 3          # a video taken and not finished in this long is queued again
+TRIES = 2                # then it is marked failed and left for me to look at
+LONGEST = 90             # seconds: past this Instagram does not recommend a reel
+SHORTEST = 6
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS queue (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, day TEXT, created TEXT, format TEXT, subject TEXT,
+    body TEXT, status TEXT DEFAULT 'queued', claimed TEXT, finished TEXT, tries INTEGER DEFAULT 0,
+    note TEXT, asset_id TEXT, dollars REAL);
+"""
+
+
+def db():
+    con = research.db()
+    have = {r["name"] for r in con.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    if "queue" not in have:
+        con.executescript(SCHEMA)
+    return con
+
+
+def estimate(fmt, cfg):
+    return content.CHARS.get(fmt, 700) / 1000 * cfg["voice_dollars_per_1000_chars"]
+
+
+# -------------------------------------------------------------- the server
+
+def fill(con=None):
+    """Put today's videos in the queue: the best of the plan that the config
+    allows and the budget covers. Run twice, it adds nothing the second time."""
+    con = con or db()
+    whole = intel.config()
+    cfg = whole["production"]
+    if whole["stop"] or not cfg["on"]:
+        return "off"
+    day, items = content.latest(con)
+    if not items:
+        return "no plan to choose from"
+    have = con.execute("SELECT COUNT(*) c FROM queue WHERE day = ? AND status != 'skipped'",
+                       (day,)).fetchone()["c"]
+    waiting = con.execute("SELECT COALESCE(SUM(dollars), 0) s FROM queue WHERE "
+                          "status IN ('queued', 'claimed')").fetchone()["s"]
+    added, why_not = 0, []
+    for c in items:
+        if have + added >= cfg["max_videos_per_day"]:
+            break
+        if c["format"] not in cfg["formats"] or not c.get("can_make"):
+            continue
+        if c["score"] < cfg["min_score"]:
+            why_not.append(f"{c['subject'][:40]} scored {c['score']:.2f}")
+            continue
+        if con.execute("SELECT 1 FROM queue WHERE subject = ? AND format = ? AND created >= ? "
+                       "AND status != 'failed'", (c["subject"], c["format"], intel.stamp(
+                           intel.now() - dt.timedelta(days=7)))).fetchone():
+            continue
+        cost = estimate(c["format"], cfg)
+        no = research.room(con, "voice", waiting + cost, cfg)
+        if no:
+            why_not.append(no)
+            break
+        # Only so much of a day goes to trying something new. Past that share
+        # a video is made today's way and is not a reading of any version.
+        arms = dict(c.get("arms") or {})
+        tried = con.execute("SELECT body FROM queue WHERE day = ?", (day,)).fetchall()
+        new = sum(1 for t in tried if json.loads(t["body"]).get("trying"))
+        trying = any(v != strategy.DEFAULTS.get(k) for k, v in arms.items())
+        if trying and new + 1 > max(1, round(cfg["experiment_share"] * cfg["max_videos_per_day"])):
+            arms = {k: strategy.DEFAULTS.get(k, v) for k, v in arms.items()}
+            trying = False
+        body = {**c, "arms": arms, "trying": trying,
+                "known": [f["id"] for f in con.execute(
+                    "SELECT id FROM findings WHERE category IN ('validated', 'preliminary') "
+                    "OR applies LIKE ?", (f'%"{c["format"]}"%',))]}
+        con.execute("INSERT INTO queue (day, created, format, subject, body, dollars) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (day, intel.stamp(), c["format"], c["subject"], json.dumps(body), cost))
+        waiting += cost
+        added += 1
+    con.commit()
+    return f"{added} queued" + (f"; held back: {'; '.join(why_not[:3])}" if why_not else "")
+
+
+def take(con=None):
+    """Hand the next video to whoever asks, and remember that it was taken.
+    One that was taken long ago and never finished is handed out again."""
+    con = con or db()
+    if intel.config()["stop"] or not intel.config()["production"]["on"]:
+        return None
+    stale = intel.stamp(intel.now() - dt.timedelta(hours=CLAIM_HOURS))
+    con.execute("UPDATE queue SET status = 'queued', note = 'taken and not finished; queued again' "
+                "WHERE status = 'claimed' AND claimed < ? AND tries < ?", (stale, TRIES))
+    con.execute("UPDATE queue SET status = 'failed', finished = ?, note = 'taken twice and never "
+                "finished' WHERE status = 'claimed' AND claimed < ? AND tries >= ?",
+                (intel.stamp(), stale, TRIES))
+    # A pick whose game has started is not worth making any more.
+    for r in con.execute("SELECT * FROM queue WHERE status = 'queued'").fetchall():
+        b = json.loads(r["body"])
+        if r["format"] == "pick" and b.get("kickoff") and b["kickoff"][:19] < intel.stamp():
+            con.execute("UPDATE queue SET status = 'skipped', finished = ?, note = 'the game "
+                        "started before it was made' WHERE id = ?", (intel.stamp(), r["id"]))
+    row = con.execute("SELECT * FROM queue WHERE status = 'queued' ORDER BY id").fetchone()
+    if row:
+        con.execute("UPDATE queue SET status = 'claimed', claimed = ?, tries = tries + 1 "
+                    "WHERE id = ?", (intel.stamp(), row["id"]))
+    con.commit()
+    return ({"id": row["id"], "format": row["format"], "subject": row["subject"],
+             **json.loads(row["body"])} if row else None)
+
+
+def finish(qid, ok, note="", asset_id=None, chars=0, con=None):
+    """What became of a video that was taken. The voice it used is written to
+    the ledger at what it actually used, not at the estimate."""
+    con = con or db()
+    row = con.execute("SELECT * FROM queue WHERE id = ?", (qid,)).fetchone()
+    if not row or row["status"] not in ("claimed", "queued"):
+        return "not waiting on that one"
+    cfg = intel.config()["production"]
+    dollars = chars / 1000 * cfg["voice_dollars_per_1000_chars"]
+    again = not ok and row["tries"] < TRIES
+    con.execute("UPDATE queue SET status = ?, finished = ?, note = ?, asset_id = ?, dollars = ? "
+                "WHERE id = ?", ("done" if ok else "queued" if again else "failed",
+                                 intel.stamp(), note[:300], asset_id, dollars, qid))
+    if chars:
+        research.charge(con, "voice", f"queue {qid} {row['format']}", dollars, f"{chars} characters")
+    con.commit()
+    return "done" if ok else "queued again" if again else "failed"
+
+
+def waiting(con=None):
+    con = con or db()
+    return [dict(r) for r in con.execute(
+        "SELECT id, day, format, subject, status, note, dollars, finished FROM queue "
+        "ORDER BY id DESC LIMIT 40")]
+
+
+# ----------------------------------------------------------- my machine
+
+def local():
+    """What my machine needs to know to render: the track and the voice."""
+    f = intel.CACHE / "produce.json"
+    return json.loads(f.read_text(encoding="utf-8-sig")) if f.exists() else None
+
+
+def slug(text):
+    return re.sub(r"[^a-z0-9]+", "-", str(text).lower()).strip("-")[:40]
+
+
+def steps(job, cfg):
+    """The commands that make one video, and the folder it lands in."""
+    py, here = sys.executable, Path(__file__).resolve().parent
+    posts = intel.POSTS
+    day, fmt = dt.date.today().isoformat(), job["format"]
+    voice = ["--engine", cfg.get("engine", "eleven")]
+    if cfg.get("music"):
+        voice += ["--music", cfg["music"]]
+    arms = ",".join(f"{k}={v}" for k, v in (job.get("arms") or {}).items()
+                    if k in ("hook", "reveal", "length", "caption", "cta"))
+    video = [py, str(here / "build_video.py")]
+    if fmt == "pick":
+        name = f"{day}-auto-{slug(job['player'])}"
+        home = job["game"].split(" at ")[-1]
+        return posts / name, [
+            [py, str(here / "build_posts.py"), "game", "--team", home, "--players",
+             f"{job['player']}:{job['market']}", "--name", name],
+            video + [str(posts / name), "--player", job["player"]] + voice
+            + (["--arms", arms] if arms else [])]
+    if fmt in ("called", "miss"):
+        out = posts / f"{day}-auto-{fmt}"
+        flag = "--called" if fmt == "called" else "--missed"
+        who = f"{job['player']}:{job['market']}" + (f":{job['player_id']}"
+                                                      if job.get("player_id") else "")
+        return out, [video + [str(out), flag, who, "--since",
+                              content.game_day(job["kickoff"])] + voice]
+    if fmt == "best":
+        name = f"{job['kickoff']}-auto-best"
+        return posts / name, [
+            [py, str(here / "build_posts.py"), "slate", "--date", job["kickoff"], "--to-hour",
+             "24", "--name", name],
+            video + [str(posts / name), "--best"] + voice]
+    if fmt == "receipt":
+        # The folder of posts made for that day is what a receipt is of.
+        for f in sorted(posts.glob("*/posted.json")):
+            picks = json.loads(f.read_text(encoding="utf-8")).get("picks") or []
+            if picks and content.game_day(picks[0]["kickoff"]) == job["kickoff"]:
+                return f.parent, [video + [str(f.parent), "--receipt"] + voice]
+        return None, []
+    out = posts / f"{day}-auto-{fmt}"
+    title = job.get("title") or (job["subject"] if job.get("text") else job["subject"][:40])
+    return out, [video + [str(out), "--card", fmt, "--say", job.get("text") or job["subject"],
+                          "--title", title] + voice]
+
+
+def check(folder, before):
+    """Is what came out fit to post. Returns the video and what is wrong with it."""
+    new = sorted(set(folder.glob("video-*.mp4")) - before, key=lambda p: p.stat().st_mtime)
+    if not new:
+        return None, ["no video was written"]
+    mp4, wrong = new[-1], []
+    secs = intel.seconds_of(mp4) or 0
+    if not SHORTEST <= secs <= LONGEST:
+        wrong.append(f"it runs {secs:.0f} seconds; the limits are {SHORTEST} to {LONGEST}")
+    cap = mp4.with_name(mp4.stem + "-caption.txt")
+    text = cap.read_text(encoding="utf-8") if cap.exists() else ""
+    if intel.LEGAL not in text:
+        wrong.append("the caption has no 21+ line")
+    if "!" in text or re.search(r"\b(I|I'm|my)\b", text):
+        wrong.append("the caption shouts or says I")
+    said = mp4.with_suffix(".txt")
+    script = said.read_text(encoding="utf-8") if said.exists() else ""
+    if not script.strip():
+        wrong.append("no script was kept beside it")
+    why = intel.unfit(script)
+    if why:
+        wrong.append(why)
+    if re.search(r"\b(lock|guaranteed|can't lose|free money)\b", script + text, re.I):
+        wrong.append("it uses a word the rules forbid")
+    return mp4, wrong
+
+
+def work(limit=None, run=subprocess.run):
+    """Take from the queue until it is empty, the day's count is reached, or
+    the hours for rendering are over."""
+    cfg = local()
+    if not intel.server() or not cfg:
+        print("nothing to do: this needs marketing/.cache/server.json and produce.json")
+        return 0
+    state = intel.remote("GET", "config")
+    hours = state["production"]["render_hours"]
+    if not hours[0] <= dt.datetime.now().hour < hours[1]:
+        print(f"outside the hours for rendering ({hours[0]}:00 to {hours[1]}:00)")
+        return 0
+    if cfg.get("engine", "eleven") not in state["production"]["voice_providers"]:
+        print(f"the voice {cfg.get('engine')} is not one the config allows")
+        return 0
+    import post_outbox
+    made = 0
+    while limit is None or made < limit:
+        job = intel.remote("POST", "queue/take", {})["job"]
+        if not job:
+            break
+        folder, cmds = steps(job, cfg)
+        if not cmds:
+            intel.remote("POST", "queue/finish", {"id": job["id"], "ok": False,
+                                                  "note": "nothing on this machine to make it from"})
+            continue
+        before = set(folder.glob("video-*.mp4")) if folder.exists() else set()
+        note, ok = "", True
+        for cmd in cmds:
+            got = run(cmd, capture_output=True, text=True, cwd=str(intel.ROOT))
+            if got.returncode != 0:
+                ok, note = False, (got.stderr or got.stdout or "").strip().splitlines()[-1][:280]
+                break
+        mp4, chars, aid = None, 0, None
+        if ok:
+            mp4, wrong = check(folder, before)
+            if wrong:
+                ok, note = False, "; ".join(wrong)
+                if mp4:
+                    post_outbox.hold(mp4, note)
+            else:
+                con = intel.db()
+                a = con.execute("SELECT id, voice_chars FROM assets WHERE path = ? ORDER BY "
+                                "made_at DESC", (str(mp4),)).fetchone()
+                con.close()
+                aid, chars = (a["id"], a["voice_chars"] or 0) if a else (None, 0)
+                note = mp4.name
+        said = intel.remote("POST", "queue/finish", {"id": job["id"], "ok": ok, "note": note,
+                                                     "asset_id": aid, "chars": chars})["said"]
+        print(f"  {job['format']}: {job['subject'][:60]} -> {said}" + (f" ({note})" if note else ""))
+        made += 1 if ok else 0
+    if made:
+        intel.push(quiet=True)
+    print(f"{made} video(s) made and in the outbox")
+    return made
+
+
+# -------------------------------------------------------------------- tests
+
+def selftest(tmp):
+    con = db()
+    con.commit()
+    intel.configure("production.max_videos_per_day", 2)
+    intel.configure("production.min_score", 0.3)
+    content.plan(con, quiet=True, why={"x|recs": {"says": [
+        "The Lions allow 7.2 catches a game, the most in the league."]}})
+    said = fill(con)
+    assert said.startswith("2 queued"), said
+    assert fill(con).startswith("0 queued")                      # the same day again adds nothing
+    first = take(con)
+    assert first and con.execute("SELECT status FROM queue WHERE id = ?",
+                                 (first["id"],)).fetchone()[0] == "claimed"
+    # Taken and abandoned: back in the line, then failed the second time.
+    old = intel.stamp(intel.now() - dt.timedelta(hours=CLAIM_HOURS + 1))
+    con.execute("UPDATE queue SET claimed = ? WHERE id = ?", (old, first["id"]))
+    con.commit()
+    again = take(con)
+    assert again["id"] == first["id"]
+    con.execute("UPDATE queue SET claimed = ? WHERE id = ?", (old, first["id"]))
+    con.commit()
+    second = take(con)
+    assert second["id"] != first["id"]
+    assert con.execute("SELECT status FROM queue WHERE id = ?", (first["id"],)).fetchone()[0] == "failed"
+    before = research.spent(con, "voice")
+    assert finish(second["id"], True, "video.mp4", "a1", 700, con) == "done"
+    assert research.spent(con, "voice") > before
+    assert finish(second["id"], True, con=con) == "not waiting on that one"
+    # The budget: nothing more is queued once the month is spent.
+    con.execute("DELETE FROM queue")
+    research.charge(con, "voice", "test", 999)
+    assert "limit" in fill(con) and not take(con)
+    con.execute("DELETE FROM spend WHERE what = 'test'")
+    con.commit()
+    # The stop switch empties nothing and hands out nothing.
+    assert fill(con).startswith(("1 queued", "2 queued"))
+    con.commit()
+    intel.configure("stop", True)
+    assert take(con) is None and fill(con) == "off"
+    intel.configure("stop", False)
+    # A started game is not rendered.
+    con.execute("INSERT INTO queue (day, created, format, subject, body, dollars) VALUES "
+                "(?, ?, 'pick', 'Late Pick', ?, 0.2)",
+                (content.today(), intel.stamp(), json.dumps(
+                    {"kickoff": intel.stamp(intel.now() - dt.timedelta(hours=1)), "player": "L"})))
+    con.execute("UPDATE queue SET status = 'done' WHERE subject != 'Late Pick'")
+    con.commit()
+    assert take(con) is None
+    assert con.execute("SELECT status FROM queue WHERE subject = 'Late Pick'").fetchone()[0] == "skipped"
+    # The commands for each kind are whole.
+    cfg = {"engine": "eleven", "music": "beat.mp3"}
+    f, cmds = steps({"format": "pick", "player": "Test Player", "market": "recs",
+                     "game": "Bears at Lions", "arms": {"hook": "number first"}}, cfg)
+    assert len(cmds) == 2 and "Lions" in cmds[0] and "hook=number first" in cmds[1]
+    f, cmds = steps({"format": "lesson", "subject": "What a tier is", "text": "Words."}, cfg)
+    assert "--card" in cmds[0] and "Words." in cmds[0] and "beat.mp3" in cmds[0]
+    f, cmds = steps({"format": "miss", "player": "T P", "market": "recs",
+                     "kickoff": "2026-11-27T01:20:00"}, cfg)
+    assert "--missed" in cmds[0] and "2026-11-26" in cmds[0]
+    # The check on what was rendered.
+    d = Path(tmp) / "q"
+    d.mkdir(exist_ok=True)
+    assert check(d, set())[1] == ["no video was written"]
+    assert intel.unfit("This was one of our elite picks, and those have been right 58 percent "
+                       "of the time this season.")
+    assert not intel.unfit("Our elite picks have been right 58.1 percent of the time this "
+                           "season, on 370 picks, and their prices needed 59.1.")
+    con.close()
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("cmd", choices=["fill", "work", "queue", "selftest"])
+    ap.add_argument("--limit", type=int)
+    a = ap.parse_args()
+    if a.cmd == "fill":
+        print(fill())
+    elif a.cmd == "work":
+        work(a.limit)
+    elif a.cmd == "queue":
+        rows = intel.remote("GET", "queue")["rows"] if intel.server() else waiting()
+        for r in rows:
+            print(f"{r['id']:>4} {r['day']} {r['status']:<8} {r['format']:<8} "
+                  f"{r['subject'][:60]}  {r['note'] or ''}")
+    else:
+        intel.selftest()
+
+
+if __name__ == "__main__":
+    sys.modules.setdefault("marketing_produce", sys.modules["__main__"])
+    main()

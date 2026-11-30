@@ -104,6 +104,61 @@ async def findings(request: Request, x_marketing_token: str | None = Header(defa
     return {"ok": True, "stored": len(rows)}
 
 
+@router.post("/history")
+async def history(request: Request, x_marketing_token: str | None = Header(default=None)) -> dict:
+    """Every post and reading another copy holds. Rows already here are left alone."""
+    guard(x_marketing_token)
+    intel, _, _ = code()
+    return {"ok": True, **intel.absorb((await request.json()).get("tables") or {})}
+
+
+@router.get("/config")
+def config(x_marketing_token: str | None = Header(default=None)) -> dict:
+    guard(x_marketing_token)
+    intel, _, _ = code()
+    return intel.config()
+
+
+@router.post("/config")
+async def configure(request: Request, x_marketing_token: str | None = Header(default=None)) -> dict:
+    guard(x_marketing_token)
+    intel, _, _ = code()
+    b = await request.json()
+    try:
+        value = intel.configure(str(b["key"]), b["value"])
+    except (SystemExit, ValueError, KeyError) as err:
+        raise HTTPException(status_code=400, detail=str(err)) from None
+    return {"ok": True, "said": f"{b['key']} is now {value}"}
+
+
+@router.get("/queue")
+def queue(x_marketing_token: str | None = Header(default=None)) -> dict:
+    guard(x_marketing_token)
+    code()
+    import marketing_produce as produce
+    return {"ok": True, "rows": produce.waiting()}
+
+
+@router.post("/queue/take")
+def queue_take(x_marketing_token: str | None = Header(default=None)) -> dict:
+    guard(x_marketing_token)
+    code()
+    import marketing_produce as produce
+    return {"ok": True, "job": produce.take()}
+
+
+@router.post("/queue/finish")
+async def queue_finish(request: Request,
+                       x_marketing_token: str | None = Header(default=None)) -> dict:
+    guard(x_marketing_token)
+    code()
+    import marketing_produce as produce
+    b = await request.json()
+    return {"ok": True, "said": produce.finish(int(b["id"]), bool(b.get("ok")),
+                                               str(b.get("note") or ""), b.get("asset_id"),
+                                               int(b.get("chars") or 0))}
+
+
 @router.get("/state")
 def state(x_marketing_token: str | None = Header(default=None)) -> dict:
     guard(x_marketing_token)

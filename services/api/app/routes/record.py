@@ -66,10 +66,12 @@ BREAKEVEN_SQL = """AVG(CASE
 # right figure for "how good is an elite pick as I would make it now", and the
 # wrong one for "what did the site tell people at the time".
 #
-# The two rules listed do not go back in time. Each needs something that was
-# not kept for earlier weeks, so the replay leaves the picks they would have
-# lifted in the tier the ranking alone gives them. The figure is therefore the
-# ranking rule's record, and says nothing yet about those two.
+# The three rules listed are applied to the board after the ranking, and the
+# replay does not apply them: it leaves the picks they would have lifted in the
+# tier the ranking alone gives them. The figure is therefore the ranking rule's
+# record. lab/training/research_replay_rules.py measures what two of the three
+# would add, read-only; the third cannot be replayed, because which linemen
+# were out was not stored for earlier weeks.
 REPLAY_BASIS = {
     "kind": "current rule, applied back over this season",
     "is": ("This season's graded picks at the prices they were offered at, tiered by "
@@ -79,6 +81,7 @@ REPLAY_BASIS = {
                "season, so the tier a pick carried when it was posted is a different "
                "record: /record/by_tier with source=live."),
     "not_applied": [
+        "A quarterback's rushing under on a high line, lifted to elite.",
         "Passing touchdown picks lifted to elite at a 60% chance or better "
         "(on the board since 26 November 2026).",
         "Carries unders lifted when a usual starting lineman is out "

@@ -48,6 +48,38 @@ def where() -> Path | None:
     return None
 
 
+def unfit(mp4) -> str | None:
+    """Why this video may not go to the outbox, or None. The rule itself is in
+    marketing_intel.unfit: one place decides what may be said."""
+    said = Path(mp4).with_suffix(".txt")
+    if not said.exists():
+        return None
+    try:
+        import marketing_intel
+        return marketing_intel.unfit(said.read_text(encoding="utf-8"))
+    except Exception:   # noqa: BLE001
+        return None
+
+
+def hold(mp4, why: str) -> int:
+    """Take a video that is already in the outbox back out of it, into a
+    folder called HELD beside it, with a note saying why. Nothing is deleted."""
+    box = where()
+    mp4 = Path(mp4)
+    if box is None:
+        return 0
+    src = box / mp4.parent.name
+    held = box / "HELD - do not post" / mp4.parent.name
+    n = 0
+    for f in src.glob(mp4.stem + "*") if src.exists() else []:
+        held.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(f), str(held / f.name))
+        n += 1
+    if n:
+        (held / (mp4.stem + "-WHY.txt")).write_text(why + "\n", encoding="utf-8")
+    return n
+
+
 def send(folder) -> int:
     """Copy a post folder's finished files into the outbox, under its own name."""
     folder = Path(folder)
@@ -60,7 +92,15 @@ def send(folder) -> int:
         out = box / folder.name
         out.mkdir(parents=True, exist_ok=True)
         n = 0
+        # A video whose words are not fit to post takes its caption with it.
+        held = {f.stem: unfit(f) for f in folder.glob("*.mp4")}
+        held = {k: v for k, v in held.items() if v}
+        for stem_, why in held.items():
+            print(f"  held back: {stem_}.mp4 ({why})")
+            hold(folder / f"{stem_}.mp4", why)
         for f in sorted(folder.iterdir()):
+            if any(f.stem.startswith(k) for k in held):
+                continue
             # The words to read over a video are for building it, not posting it.
             # The caption written for each video is for posting and does go.
             script = (f.suffix == ".txt" and f.stem.startswith("video-")

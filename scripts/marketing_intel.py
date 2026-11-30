@@ -129,11 +129,115 @@ CREATE TABLE IF NOT EXISTS jobs (
     note TEXT);
 """
 # Columns added since the first version. An old database gains them in place.
+# What the machine is allowed to do without asking. Kept in config.json beside
+# the record, on the server, and changed with `config set`. Anything not in
+# the file takes the value here.
+DEFAULT_CONFIG = {
+    # Ends everything that spends or makes: research, the queue, rendering.
+    "stop": False,
+    # Let a finished experiment change how videos are made. Off, it only says
+    # what it would have done.
+    "auto_decide": True,
+    "production": {
+        "on": True,
+        "max_videos_per_day": 2,
+        "max_spend_per_day": 1.00,
+        "max_spend_per_month": 15.00,
+        # An estimate of what the voice costs, used only to keep the ledger.
+        "voice_dollars_per_1000_chars": 0.30,
+        "voice_providers": ["eleven"],
+        # Hours of my machine's own clock between which it may render.
+        "render_hours": [8, 23],
+        "min_score": 0.55,
+        "formats": ["pick", "called", "miss", "best", "receipt", "stat", "lesson", "product",
+                    "versus", "compare", "weekly", "model"],
+        # The share of a day's videos that may try a version that is not today's way.
+        "experiment_share": 0.5,
+    },
+    "research": {
+        "on": True,
+        "daily_model": "claude-haiku-5-5",
+        "weekly_model": "claude-opus-5-5",
+        "weekly_searches": 8,
+        "max_spend_per_day": 1.00,
+        "max_spend_per_month": 8.00,
+    },
+}
+
+
+def config():
+    """The settings in force: the defaults, with whatever the file changes."""
+    out = json.loads(json.dumps(DEFAULT_CONFIG))
+    f = HOME / "config.json"
+    if f.exists():
+        try:
+            for k, v in json.loads(f.read_text(encoding="utf-8-sig")).items():
+                if isinstance(v, dict) and isinstance(out.get(k), dict):
+                    out[k].update({kk: vv for kk, vv in v.items() if kk in out[k]})
+                elif k in out:
+                    out[k] = v
+        except ValueError:
+            pass                     # a broken file must not stop the hour; defaults stand
+    return out
+
+
+def configure(key, value):
+    """Change one setting, e.g. production.max_videos_per_day. A key that does
+    not exist or a value of the wrong kind is refused, so a typo cannot quietly
+    turn a limit off."""
+    parts = key.split(".")
+    spot = DEFAULT_CONFIG
+    for p in parts[:-1]:
+        spot = spot.get(p) if isinstance(spot, dict) else None
+    if not isinstance(spot, dict) or parts[-1] not in spot:
+        raise SystemExit(f"there is no setting called {key}")
+    was = spot[parts[-1]]
+    if isinstance(was, bool):
+        if not isinstance(value, bool):
+            value = str(value).lower() in ("1", "true", "on", "yes")
+    elif isinstance(was, (int, float)):
+        value = type(was)(float(value))
+    elif isinstance(was, list) and not isinstance(value, list):
+        value = [x.strip() for x in str(value).split(",") if x.strip()]
+        if was and isinstance(was[0], int):
+            value = [int(x) for x in value]
+    f = HOME / "config.json"
+    cur = json.loads(f.read_text(encoding="utf-8-sig")) if f.exists() else {}
+    spot = cur
+    for p in parts[:-1]:
+        spot = spot.setdefault(p, {})
+    spot[parts[-1]] = value
+    HOME.mkdir(parents=True, exist_ok=True)
+    f.write_text(json.dumps(cur, indent=1), encoding="utf-8")
+    # Written beside the scheduled work, so the dashboard shows who changed
+    # what and when. Not a strategy decision: it does not move the version.
+    con = db()
+    con.execute("PRAGMA busy_timeout=2000")
+    try:
+        con.execute("INSERT INTO jobs (name, started, ended, ok, note) VALUES ('setting', ?, ?, 1, ?)",
+                    (stamp(), stamp(), f"{key}: {json.dumps(was)} to {json.dumps(value)}"))
+        con.commit()
+    except sqlite3.OperationalError:
+        pass                         # the setting is saved; only the note is lost
+    con.close()
+    return value
+
+
+def unfit(script):
+    """Why a video's words may not be posted, or None. One rule so far: the
+    elite hit rate without how many picks it is on and what the prices needed."""
+    s = script or ""
+    if "elite" in s and re.search(r"percent of the time", s) and "needed" not in s:
+        return ("it gives the elite hit rate without how many picks it is on or what "
+                "their prices needed")
+    return None
+
+
 ADDED = {"assets": {"parts": "TEXT", "facts": "TEXT", "arms": "TEXT", "strategy": "INTEGER"},
          "snapshots": {"media_id": "TEXT", "bucket": "INTEGER", "follows": "REAL"},
          "findings": {"category": "TEXT", "area": "TEXT", "url": "TEXT", "collected": "TEXT",
                       "limitations": "TEXT", "relevance": "TEXT", "hypothesis": "TEXT",
-                      "updated": "TEXT"},
+                      "updated": "TEXT", "applies": "TEXT"},
          "experiments": {"metric": "TEXT", "formats": "TEXT"}}
 
 
@@ -245,15 +349,67 @@ def store(rows):
     con = db()
     for r in rows:
         vals = [r.get(c) for c in ASSET_COLS]
+        # The record here is the one that counts. A video sent again changes
+        # it only when it has been rendered again since.
         con.execute(f"INSERT INTO assets ({', '.join(ASSET_COLS)}) VALUES "
                     f"({', '.join('?' * len(ASSET_COLS))}) ON CONFLICT(id) DO UPDATE SET "
-                    + ", ".join(f"{c} = excluded.{c}" for c in ASSET_COLS[1:]), vals)
+                    + ", ".join(f"{c} = excluded.{c}" for c in ASSET_COLS[1:])
+                    + " WHERE excluded.made_at > assets.made_at", vals)
         if r.get("caption"):
             keep_caption(con, r["id"], json.loads(r.get("arms") or "{}").get("caption")
                          or "short", r["caption"])
     con.commit()
     con.close()
     return len(rows)
+
+
+HISTORY = {"media": ("media_id",), "snapshots": ("media_id", "taken_at"),
+           "account": ("taken_at",), "decisions": ("at", "variable")}
+
+
+def counts(con=None):
+    """How many of everything is on file. Compared before and after a move."""
+    own = con is None
+    con = con or db()
+    out = {t: con.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+           for t in ("assets", "media", "snapshots", "findings", "experiments", "decisions",
+                     "account", "captions")}
+    out["tied"] = con.execute("SELECT COUNT(*) FROM media WHERE asset_id IS NOT NULL").fetchone()[0]
+    if own:
+        con.close()
+    return out
+
+
+def absorb(tables):
+    """Take another copy's history into this record: every post, every
+    reading, the follower counts, the decisions. A row this record already has
+    is left exactly as it is, so nothing here can be overwritten by an older
+    copy, and sending the same history twice adds nothing."""
+    con = db()
+    added = {}
+    for name, keys in HISTORY.items():
+        have = {r["name"] for r in con.execute(f"PRAGMA table_info({name})")}
+        n = 0
+        for row in tables.get(name) or []:
+            row = {k: v for k, v in row.items() if k in have and k != "id"}
+            where = " AND ".join(f"{k} IS ?" for k in keys)
+            if con.execute(f"SELECT 1 FROM {name} WHERE {where}",
+                           [row.get(k) for k in keys]).fetchone():
+                if name == "media" and row.get("asset_id"):
+                    # A tie made on my machine fills a gap here, never replaces one.
+                    con.execute("UPDATE media SET asset_id = ?, matched_by = ? WHERE media_id = ? "
+                                "AND asset_id IS NULL", (row["asset_id"], row.get("matched_by"),
+                                                         row["media_id"]))
+                continue
+            cols = list(row)
+            con.execute(f"INSERT INTO {name} ({', '.join(cols)}) VALUES "
+                        f"({', '.join('?' * len(cols))})", [row[c] for c in cols])
+            n += 1
+        added[name] = n
+    con.commit()
+    out = {"added": added, "now": counts(con)}
+    con.close()
+    return out
 
 
 def push(quiet=False):
@@ -277,9 +433,20 @@ def push(quiet=False):
     remote("POST", "findings", {"findings": known})
     for aid, url in tied:
         remote("POST", "link", {"asset": aid, "url": url})
+    # And the history: every post and every reading taken here.
+    con = db()
+    mine = counts(con)
+    tables = {name: [dict(r) for r in con.execute(f"SELECT * FROM {name}")] for name in HISTORY}
+    con.close()
+    moved = remote("POST", "history", {"tables": tables})
     if not quiet:
         print(f"{got['stored']} video(s), {len(known)} finding(s) and {len(tied)} reel tie(s) "
               "on the server's record")
+        print("history added there: " + ", ".join(f"{n} {t}" for t, n in moved["added"].items()))
+        print(f"{'':<12}{'here':>8}{'server':>8}")
+        for k in ("assets", "media", "snapshots", "findings", "decisions", "account", "tied"):
+            flag = "" if moved["now"][k] >= mine[k] else "   <- the server has fewer"
+            print(f"{k:<12}{mine[k]:>8}{moved['now'][k]:>8}{flag}")
     return got["stored"]
 
 
@@ -597,7 +764,7 @@ def graph(path, token, tries=3, base=None, **q):
             raise Refused(None, f"could not reach Instagram: {e}") from None
 
 
-def config():
+def credentials():
     f = TOKEN[0]
     if not f.exists():
         return None
@@ -716,7 +883,7 @@ def collect(quiet=False):
     numbers once at each age and does nothing when nothing is due."""
     say = (lambda *a: None) if quiet else print
     con = db()
-    cfg = config()
+    cfg = credentials()
     if not cfg:
         note(con, "api", "no token saved")
         con.commit()
@@ -828,7 +995,7 @@ def token_state(con, cfg):
 
 def renew():
     """A new long-lived token by the supported route for the kind in use."""
-    cfg = config()
+    cfg = credentials()
     if not cfg:
         raise SystemExit("no token saved")
     con = db()
@@ -922,7 +1089,7 @@ def alerts(con, say=print):
 
 def auto_renew(quiet=False):
     """Renew without being asked when the end is near and it can be done."""
-    con, cfg = db(), config()
+    con, cfg = db(), credentials()
     if not cfg:
         return
     left = days_left(con)
@@ -1027,6 +1194,17 @@ def sync(quiet=False):
             say(f"record, dashboard, report and plan copied to {keep}")
     except Exception as err:   # noqa: BLE001
         say(f"could not reach the server: {err}")
+        return
+    try:
+        import contextlib
+        import io
+        import marketing_produce
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            marketing_produce.work()
+        say(out.getvalue().strip())
+    except Exception as err:   # noqa: BLE001
+        say(f"rendering stopped: {err}")
 
 
 def claims():
@@ -1034,10 +1212,7 @@ def claims():
     many picks it is on or what the prices needed. Those must not be posted
     as they are: the caption beside each is right, the voice is not."""
     con = db()
-    bad = [a for a in con.execute("SELECT * FROM assets ORDER BY made_at")
-           if re.search(r"percent of the time", a["script"] or "")
-           and "elite" in (a["script"] or "")
-           and "needed" not in a["script"]]
+    bad = [a for a in con.execute("SELECT * FROM assets ORDER BY made_at") if unfit(a["script"])]
     for a in bad:
         print(f"{'POSTED ' if a['reel_id'] else 'not posted'}  {folder(a['path'])}/{leaf(a['path'])}")
     print(f"{len(bad)} video(s) say the elite rate without its sample or what the prices "
@@ -1064,8 +1239,10 @@ def selftest():
     global REPORTS
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         tmp = Path(tmp)
+        global HOME
         DB[0] = tmp / "t.db"
         TOKEN[0] = tmp / "none.json"
+        HOME = tmp
         day = dt.date.today().isoformat()
         OUTBOX[0] = False
         (tmp / f"{day}-test").mkdir()
@@ -1142,6 +1319,46 @@ def selftest():
         strategy.selftest(tmp)
         import marketing_content
         marketing_content.selftest(tmp)
+        import marketing_research
+        marketing_research.selftest(tmp)
+        import marketing_produce
+        marketing_produce.selftest(tmp)
+        # Settings: a real key changes, a wrong one is refused, a broken file is survived.
+        assert configure("production.max_videos_per_day", "3") == 3
+        assert config()["production"]["max_videos_per_day"] == 3
+        try:
+            configure("production.max_vidoes", 9)
+            raise AssertionError("a misspelt setting was accepted")
+        except SystemExit:
+            pass
+        (HOME / "config.json").write_text("{not json", encoding="utf-8")
+        assert config()["production"]["max_videos_per_day"] == 2
+        (HOME / "config.json").unlink()
+        # History from another copy is added once and never overwrites.
+        con = db()
+        was = counts(con)
+        hist = {name: [dict(r) for r in con.execute(f"SELECT * FROM {name}")] for name in HISTORY}
+        con.close()
+        hist["snapshots"].append({"media_id": "m1", "taken_at": "2020-01-01T00:00:00",
+                                  "views": 5.0, "bucket": 1, "hours_live": 1.2})
+        hist["media"][0] = dict(hist["media"][0], caption="an older copy's words")
+        got = absorb(hist)
+        assert got["added"]["snapshots"] == 1 and got["added"]["media"] == 0
+        assert got["now"]["snapshots"] == was["snapshots"] + 1
+        assert absorb(hist)["added"]["snapshots"] == 0
+        con = db()
+        assert con.execute("SELECT caption FROM media WHERE media_id = ?",
+                           (hist["media"][0]["media_id"],)).fetchone()[0] != "an older copy's words"
+        # A backup opens again and holds what the record held.
+        full = counts(con)
+        con.close()
+        src, copy = sqlite3.connect(DB[0]), sqlite3.connect(tmp / "copy.db")
+        src.backup(copy)
+        src.close()
+        copy.close()
+        live, DB[0] = DB[0], tmp / "copy.db"
+        assert counts() == full
+        DB[0] = live
         # Videos made on one machine are taken into another's record once.
         con = db()
         rows = [{c: a[c] for c in ASSET_COLS} for a in con.execute("SELECT * FROM assets")]
@@ -1164,6 +1381,10 @@ def main():
     for name in ("backfill", "captions", "list", "pull", "selftest", "health", "renew",
                  "unmatched", "backup", "schedule", "push", "claims"):
         sub.add_parser(name)
+    p = sub.add_parser("config")
+    p.add_argument("action", nargs="?", choices=["show", "set"], default="show")
+    p.add_argument("key", nargs="?")
+    p.add_argument("value", nargs="?")
     p = sub.add_parser("collect")
     p.add_argument("--quiet", action="store_true")
     p = sub.add_parser("link")
@@ -1188,6 +1409,14 @@ def main():
             link(a.asset, a.url)
     elif a.cmd == "push":
         push()
+    elif a.cmd == "config":
+        if a.action == "set":
+            if server():
+                print(remote("POST", "config", {"key": a.key, "value": a.value})["said"])
+            else:
+                print(f"{a.key} is now {configure(a.key, a.value)}")
+        else:
+            print(json.dumps(remote("GET", "config") if server() else config(), indent=1))
     elif a.cmd == "claims":
         claims()
     elif a.cmd == "import":

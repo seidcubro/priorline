@@ -225,8 +225,8 @@ def test_the_comparison_can_fail(builds):
     before = {k: v for k, v in builds["cut"][m].items() if k[1] > since}
     found = differences(before, builds["control"])
     changed = {key for hits in found.values() for key, *_ in hits}
-    print(f"
-{m}: the last week's rows after the week before them is rewritten: "
+    print()
+    print(f"{m}: the last week's rows after the week before them is rewritten: "
           f"{len(changed):,} of {len(before):,} rows changed, in {len(found)} features")
     assert len(changed) > 0.5 * len(before), "rewriting the games a row is built from changed nothing"
 

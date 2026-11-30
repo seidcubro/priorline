@@ -584,6 +584,16 @@ def _time_split(
 
     split_idx = max(1, int(round(n * (1.0 - test_frac))))
     split_idx = min(split_idx, n - 1)
+    # Cut between two days, never through one. Cut by row count alone, the
+    # line usually fell in the middle of a Sunday: some players from a game on
+    # the training side and their team-mates from the same game on the test
+    # side, which makes the held-out numbers a little kinder than they are.
+    dates = df["as_of_game_date"].to_numpy()
+    first = split_idx
+    while first > 1 and dates[first - 1] == dates[split_idx]:
+        first -= 1
+    if first > 1 or dates[0] != dates[split_idx]:
+        split_idx = first
 
     train_df = df.iloc[:split_idx].copy()
     test_df = df.iloc[split_idx:].copy()
@@ -748,6 +758,25 @@ def main():
         artifact_path = os.path.join(
             ARTIFACT_DIR, f"{MODEL_NAME}_{MARKET_CODE}_lb{LOOKBACK}.joblib"
         )
+        # A trial must not write over the model the site is serving.
+        #
+        # The file is named for the model family, and a family's settings come
+        # from the environment. So a trial of the live family with one setting
+        # changed and ACTIVATE_MODEL=0 has the live model's file name, and it
+        # used to replace that file and its recorded scores while printing
+        # that the active model was unchanged.
+        trial = False
+        if not ACTIVATE_MODEL:
+            try:
+                cur.execute("SELECT artifact_path FROM active_models WHERE market_id = %s",
+                            (market_id,))
+                live = cur.fetchone()
+                trial = bool(live) and (os.path.basename(str(live["artifact_path"]))
+                                        == os.path.basename(artifact_path))
+            except Exception:
+                conn.rollback()
+        stem = f"{MODEL_NAME}_{MARKET_CODE}_lb{LOOKBACK}" + ("_trial" if trial else "")
+        artifact_path = os.path.join(ARTIFACT_DIR, stem + ".joblib")
         joblib.dump(shipped, artifact_path)
 
         # Linear models get their coefficients recorded, not an empty dict.
@@ -819,11 +848,14 @@ def main():
             "feature_importances": feature_importances,
         }
 
-        meta_path = os.path.join(
-            ARTIFACT_DIR, f"{MODEL_NAME}_{MARKET_CODE}_lb{LOOKBACK}.json"
-        )
+        meta_path = os.path.join(ARTIFACT_DIR, stem + ".json")
         with open(meta_path, "w", encoding="utf-8") as f:
             json.dump(meta, f, indent=2)
+        if trial:
+            print(f"ACTIVATE_MODEL=0 and {MODEL_NAME} is the live model for {MARKET_CODE}: "
+                  f"written beside it as {stem}, the live file and its scores untouched")
+            print(json.dumps(meta, indent=2))
+            return
 
         try:
             cur.execute(

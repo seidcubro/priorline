@@ -30,7 +30,9 @@ Env: RULES_SINCE (default 2026-11-22), MIN_PICKS (default 40).
 
 import os
 
+import numpy as np
 import pandas as pd
+import stats_ci as S
 from sqlalchemy import create_engine, text
 
 DATABASE_URL = os.getenv(
@@ -97,11 +99,8 @@ def main():
 
 
 QB_SQL = """
-SELECT COUNT(*) AS picks,
-       AVG(CASE WHEN r.hit THEN 1.0 ELSE 0 END) AS right_rate,
-       AVG(CASE WHEN r.price_american > 0 THEN 100.0 / (r.price_american + 100.0)
-                WHEN r.price_american < 0 THEN -r.price_american / (-r.price_american + 100.0)
-           END) AS needed
+SELECT r.game_date, h.player_name, h.market_code, h.line, r.hit, r.price_american,
+       h.edge_tier
 FROM prop_edge_results r
 JOIN prop_edges_history h ON h.id = r.edge_id
 WHERE r.hit IS NOT NULL
@@ -111,6 +110,7 @@ WHERE r.hit IS NOT NULL
   AND ((h.market_code = 'rush_att' AND h.line > 5.5)
        OR (h.market_code = 'rush_yds' AND h.line > 25.5))
   AND h.player_name IN (SELECT name FROM players WHERE position = 'QB')
+ORDER BY r.game_date, h.player_name, h.market_code
 """
 
 
@@ -213,27 +213,70 @@ def sure_pass_tds(engine):
               f"right {r['right_rate']:.1%}, needed {r['needed']:.1%} (backtest: 65% on 231)")
 
 
+def needed_at(price):
+    """The share of the time a pick has to be right to break even at a price."""
+    price = float(price)
+    return 100.0 / (price + 100.0) if price > 0 else -price / (-price + 100.0)
+
+
+def units_at(price, hit):
+    """What one unit staked returned at a price."""
+    price = float(price)
+    return (price / 100.0 if price > 0 else 100.0 / -price) if hit else -1.0
+
+
 def qb_rush_unders(engine):
     """The high-line quarterback rushing under, which the board lifts to elite.
 
-    It went live on 27 November 2026 on a backtest of 66.5% on 161 picks. This
-    is what it has done since, on its own line so it cannot hide inside a tier.
+    It went live on 27 November 2026. Everything before that date is the data
+    the rule was found on: the lines it uses (5.5 carries, 25.5 yards) were
+    chosen looking at those games, after a good many other rules had been
+    tried and dropped, so its record there flatters it by an amount nobody can
+    measure. Only what it has done since counts as evidence, and it is kept
+    on its own line here so it cannot hide inside a tier.
+
+    Said with it every time: how many picks, how far the rate is from what
+    the prices needed and how sure that is, what a unit a pick returned, and
+    how much of it is one or two quarterbacks.
     """
     since = os.getenv("QB_RUSH_SINCE", "2026-11-27")
     try:
         with engine.connect() as conn:
-            r = pd.read_sql(text(QB_SQL), conn, params={"since": since}).iloc[0]
+            d = pd.read_sql(text(QB_SQL), conn, params={"since": since})
     except Exception as exc:
         print(f"  high-line quarterback rushing unders: could not be read ({exc})")
         return
-    n = int(r["picks"] or 0)
+    d = d[d["price_american"].notna()].reset_index(drop=True)
+    n = len(d)
+    head = f"  high-line quarterback rushing unders since {since}: {n} graded"
+    if n == 0:
+        print(f"{head}. Found on 43 picks at 65.1% against 52.4% needed, which is "
+              "the data it was chosen on and not a record.")
+        return
+    hit = d["hit"].astype(float).to_numpy()
+    need = d["price_american"].map(needed_at).to_numpy()
+    units = np.array([units_at(p, h) for p, h in zip(d["price_american"], d["hit"])])
+    top = d["player_name"].value_counts()
+    who = ", ".join(f"{name} {count}" for name, count in top.head(3).items())
+    print(f"{head}, {int(hit.sum())} right")
+    print(f"    by quarterback: {who}; {len(top)} quarterbacks in all, the busiest "
+          f"{top.iloc[0] / n:.0%} of the picks")
+    print(f"    by market: " + ", ".join(
+        f"{m} {int(g['hit'].sum())} of {len(g)}" for m, g in d.groupby("market_code")))
+    print(f"    at the posted prices: {units.sum():+.2f} units on {n} one-unit picks")
     if n < MIN_PICKS:
-        print(f"  high-line quarterback rushing unders since {since}: {n} graded, "
-              f"under {MIN_PICKS}, too few to read (backtest: 66.5% on 161)")
-    else:
-        print(f"  high-line quarterback rushing unders since {since}: {n} graded, "
-              f"right {r['right_rate']:.1%}, needed {r['needed']:.1%} "
-              f"(backtest: 66.5% on 161)")
+        print(f"    under {MIN_PICKS} picks: too few for a rate. Nothing to conclude yet.")
+        return
+    weeks = pd.to_datetime(d["game_date"]).dt.strftime("%G-%V").to_numpy()
+    diff = hit - need
+    gap, lo, hi = S.clustered_bootstrap(lambda i: float(np.mean(diff[i])), weeks, n_boot=2000)
+    print(f"    right {hit.mean():.1%}, needed {need.mean():.1%}: {gap:+.1%} "
+          f"[{lo:+.1%}, {hi:+.1%}] with weeks kept whole")
+    half = n // 2
+    print(f"    first half {hit[:half].mean():.1%} on {half}, second half "
+          f"{hit[half:].mean():.1%} on {n - half}")
+    print("    Not measured: the closing line. Prices are read when a pick is posted "
+          "and not again at kickoff.")
 
 
 if __name__ == "__main__":

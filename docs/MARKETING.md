@@ -417,3 +417,28 @@ API.
   makes one; what changed in the model is mine to say.
 - **Profile visits and the retention curve per reel.** Instagram does not
   give them through the API.
+
+## The story video (proof of concept, 6 December 2026)
+
+`scripts/build_reel.py` tells one pick as a story of about thirty seconds, beside
+`build_video.py`, which is untouched and still makes everything the queue asks for.
+One structure so far, "bait": the case against the pick first, then how often he
+has actually done it, our number, and what the price asks. It only fits a
+touchdown-pass pick whose matchup argues against it, and it says so and stops
+on anything else.
+
+    python scripts/build_reel.py marketing/social/posts/<folder> --player "Sam Darnold" --draft
+    python scripts/build_reel.py marketing/social/posts/<folder> --player "Sam Darnold"
+
+`--draft` is silent and free. The voiced one is a single ElevenLabs take, checked
+against the day's voice limit and charged to the ledger before the call. The take
+is kept in `marketing/.cache/takes`, so drawing the same words again is free.
+Gaps in the voice longer than a third of a second are cut down to that.
+
+What it decided is written to the asset's `variants` and to a `.json` beside the
+video: structure, hook, words a minute, scenes, frames a second, caption style,
+transitions, voice settings, outro length, and a check of the sound (peak,
+clipping, longest quiet stretch, range). Nothing reads those yet.
+
+What it copies from the Elite Picks advertisement is a guess about what holds
+attention, not a finding. One video exists. Nothing has been posted or measured.

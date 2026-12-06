@@ -1,0 +1,760 @@
+"""One pick told as a thirty second story. A proof of concept, beside build_video.py.
+
+build_video.py reads a report aloud: the line, his number, his team, the
+defence, the pick. This tells a story with the same facts: the obvious case
+first, then the turn, then what the price asks. One structure so far ("bait"):
+it needs a pick whose matchup argues against it, because that is the bait.
+
+    python scripts/build_reel.py marketing/social/posts/<folder> --player "Sam Darnold" --draft
+    python scripts/build_reel.py marketing/social/posts/<folder> --player "Sam Darnold"
+
+--draft is silent and free: the words are timed as if spoken at 190 a minute.
+Without it the voice is ElevenLabs, said in one take so it flows, and the
+cost goes in the spend ledger before the call is made.
+
+Every figure is the post's own (posted.json). Nothing is typed, and no chart
+draws a number the post does not hold: the league rank is a place on a
+ladder, not 31 invented bars. The price and what it needs are on screen.
+
+What it decided (structure, pace, scene count, voice settings, renderer
+version) is written to the asset's `variants`, so the record can later say
+which of those choices moved anything.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import datetime as dt
+import json
+import math
+import random
+import re
+import subprocess
+import tempfile
+import wave
+from pathlib import Path
+
+import imageio_ffmpeg
+import numpy as np
+from PIL import Image, ImageChops, ImageDraw, ImageEnhance, ImageFilter
+
+import build_brand as bb
+import build_video as bv
+import marketing_intel as intel
+import post_art as art
+import post_sound as snd
+
+RENDERER = "reel-1"
+W, H = 1080, 1920
+OVER = 1.22                       # the ground is drawn this much bigger than the frame, to move in
+RATE = snd.RATE
+GOLD, PAPER, NIGHT = bb.rgb(bb.GOLD), (244, 240, 230), (7, 9, 11)
+HEAVY, WIDE, SERIF = "Archivo-62-700", "Archivo-78-800", "Besley-900"
+VOICE = {"stability": 0.30, "similarity_boost": 0.8, "style": 0.70, "use_speaker_boost": True,
+         "speed": 1.12}
+NOTICE = "21+. Projections, not betting advice. Gambling problem? Call 1-800-GAMBLER."
+ONES = ("zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen "
+        "fifteen sixteen seventeen eighteen nineteen").split()
+TENS = "x x twenty thirty forty fifty sixty seventy eighty ninety".split()
+ORDINAL = ("x first second third fourth fifth sixth seventh eighth ninth tenth eleventh twelfth "
+           "thirteenth fourteenth fifteenth sixteenth").split()
+TIMES = {0: "never", 1: "once", 2: "twice"}
+
+
+# ------------------------------------------------------------------ words
+
+def two(n):
+    n = int(n)
+    return ONES[n] if n < 20 else TENS[n // 10] + ("-" + ONES[n % 10] if n % 10 else "")
+
+
+def spoken(x):
+    """A number the way a person says it: 2.5 is two and a half."""
+    whole, part = int(x), round(x - int(x), 2)
+    if part == 0:
+        return two(whole)
+    if part == 0.5:
+        return (two(whole) + " and a half") if whole else "a half"
+    return f"about {two(round(x))}"
+
+
+def price_said(p):
+    """-220 is minus two twenty."""
+    n = abs(int(p))
+    rest = n % 100
+    return ("minus " if p < 0 else "plus ") + two(n // 100) + (" " + two(rest) if rest else " hundred")
+
+
+def needed(price):
+    return 100 / (price + 100) if price > 0 else -price / (-price + 100)
+
+
+def story(p):
+    """The beats: what is said, and the facts each picture needs.
+
+    The bait: the matchup says one thing, loudly. Then how often he has
+    actually done it. Then our number, and then what the price asks.
+    """
+    m = re.search(r"(\d+)(?:ST|ND|RD|TH) (MOST|FEWEST)", p["tiles"][2][2])
+    who = re.search(r"THE (\w+) ALLOW", p["tiles"][2][1])
+    over_matchup = m and m.group(2) == "MOST"
+    if p["market_code"] != "pass_td" or not m or not who or over_matchup != (p["side"] == "under"):
+        raise SystemExit("this story needs a touchdown-pass pick whose matchup argues against it")
+    rank, them = int(m.group(1)), who.group(1).title()
+    allow, avg, zone = float(p["tiles"][2][0]), float(p["tiles"][0][0]), float(p["tiles"][1][0])
+    ask = math.floor(p["line"]) + 1
+    did = sum(1 for v in p["form"] if v > p["line"])
+    day = dt.datetime.fromisoformat(p["kickoff"]).strftime("%A")
+    often = TIMES.get(did, f"{two(did)} times")
+    f = {"rank": rank, "them": them, "allow": allow, "avg": avg, "zone": zone, "ask": ask,
+         "did": did, "need": needed(p["price"])}
+    return [
+        ("hook", f"The {them} give up {spoken(allow)} touchdown passes a game. "
+                 f"{ORDINAL[rank].title()} most in football.", f),
+        ("bait", f"And {p['player_name']} gets them {day} night. So, {two(ask)} touchdowns? "
+                 f"Easy, right?", f),
+        ("turn", f"Hold on. He's done that {often} in his last {two(len(p['form']))}. "
+                 f"{often.title()}.", f),
+        ("why", f"He averages {spoken(avg)} a game, and he only throws inside the twenty "
+                f"{spoken(zone)} times a night.", f),
+        ("call", f"Our number: {spoken(p['prior'])}. The line: {spoken(p['line'])}. "
+                 f"PriorLine says {p['side']}.", f),
+        ("catch", f"Now look at the price. {price_said(p['price']).capitalize()}. "
+                  f"That's the catch.", f),
+        ("end", "PriorLine. Our prior. Their line.", f),
+    ]
+
+
+# ----------------------------------------------------------------- motion
+
+def clamp(v, lo=0.0, hi=1.0):
+    return max(lo, min(hi, v))
+
+
+def out_cubic(k):
+    k = clamp(k)
+    return 1 - (1 - k) ** 3
+
+
+def back(k, c=2.2):
+    k = clamp(k)
+    return 1 + (c + 1) * (k - 1) ** 3 + c * (k - 1) ** 2
+
+
+def font(name, size):
+    return bb.font(name, max(1, round(size)))
+
+
+def mixc(a, b, t):
+    return tuple(int(a[i] + (b[i] - a[i]) * t) for i in range(3))
+
+
+# ------------------------------------------------------------- the ground
+
+def stadium(tint, seed=1):
+    """A night ground from nothing: sky, three tiers of crowd, two banks of
+    lights with their beams, and a field running away from the camera.
+    Bigger than the frame, so the camera has room to move in it."""
+    w, h = int(W * OVER), int(H * OVER)
+    rng = np.random.default_rng(seed)
+    y = np.linspace(0, 1, h)[:, None]
+    base = np.array(mixc(tint, NIGHT, 0.35), dtype=float)
+    sky = base[None, None, :] * (1.05 - 0.75 * y)[..., None] * np.ones((1, w, 1))
+    img = np.clip(sky, 0, 255)
+    # The stands: bands of small lights, denser and dimmer the further up.
+    top, bottom = int(h * 0.22), int(h * 0.50)
+    crowd = (rng.random((bottom - top, w)) > 0.93) * rng.random((bottom - top, w))
+    tiers = (np.sin(np.linspace(0, 9 * math.pi, bottom - top)) > -0.55)[:, None]
+    crowd = crowd * tiers * np.linspace(0.45, 1.0, bottom - top)[:, None]
+    lit = np.array(mixc(tint, PAPER, 0.7), dtype=float)
+    img[top:bottom] += crowd[..., None] * lit * 0.9
+    im = Image.fromarray(img.astype(np.uint8))
+    # The field: stripes of turf closing toward a point, then the lines.
+    turf = Image.new("RGB", (w, h), (0, 0, 0))
+    d = ImageDraw.Draw(turf)
+    vx, vy, n = w // 2, int(h * 0.50), 16
+    for i in range(n):
+        y0 = vy + (h - vy) * (i / n) ** 2.0
+        y1 = vy + (h - vy) * ((i + 1) / n) ** 2.0
+        shade = mixc(mixc(tint, (20, 70, 40), 0.55), NIGHT, 0.55 if i % 2 else 0.42)
+        d.rectangle([0, y0, w, y1], fill=shade)
+        d.line([(0, y0), (w, y0)], fill=mixc(tint, PAPER, 0.42), width=max(2, int(1 + i * 0.45)))
+    for k in (-0.62, -0.2, 0.2, 0.62):                      # hash marks and sidelines, to the point
+        d.line([(vx + k * 150, vy), (vx + k * w * 1.9, h)], fill=mixc(tint, PAPER, 0.36),
+               width=4 if abs(k) > 0.5 else 2)
+    fade = Image.linear_gradient("L").resize((w, h - vy)).point(lambda v: min(255, int(v * 2.4)))
+    mask = Image.new("L", (w, h), 0)
+    mask.paste(fade, (0, vy))
+    im.paste(turf, (0, 0), mask)
+    # The lights: two banks, their bloom, and beams falling to the field.
+    glow = Image.new("RGB", (w, h), (0, 0, 0))
+    g = ImageDraw.Draw(glow)
+    beams = Image.new("RGB", (w, h), (0, 0, 0))
+    for cx in (int(w * 0.14), int(w * 0.86)):
+        ImageDraw.Draw(beams).polygon(
+            [(cx - 70, int(h * 0.11)), (cx + 70, int(h * 0.11)),
+             (vx + 380, int(h * 0.70)), (vx - 380, int(h * 0.70))], fill=(46, 50, 56))
+    im = ImageChops.add(im, beams.filter(ImageFilter.GaussianBlur(70)))
+    for cx in (int(w * 0.14), int(w * 0.86)):
+        for r in range(4):
+            for c in range(6):
+                x, yy = cx + (c - 2.5) * 40, int(h * 0.085) + r * 38
+                g.ellipse([x - 13, yy - 13, x + 13, yy + 13], fill=(255, 255, 255))
+    bloom = glow.filter(ImageFilter.GaussianBlur(46))
+    im = ImageChops.add(im, ImageEnhance.Brightness(bloom).enhance(1.5))
+    im = ImageChops.add(im, glow.filter(ImageFilter.GaussianBlur(3)).point(lambda v: v if v > 150 else 0))
+    haze = Image.new("L", (w, h), 0)                        # mist where the stands meet the grass
+    ImageDraw.Draw(haze).ellipse([-200, vy - 190, w + 200, vy + 230], fill=120)
+    im.paste(Image.new("RGB", (w, h), mixc(tint, PAPER, 0.45)), (0, 0),
+             haze.filter(ImageFilter.GaussianBlur(120)))
+    floor = Image.linear_gradient("L").resize((w, int(h * 0.36))).point(lambda v: int(v * 0.86))
+    low = Image.new("L", (w, h), 0)
+    low.paste(floor, (0, h - floor.height))
+    im.paste(Image.new("RGB", (w, h), NIGHT), (0, 0), low)
+    edge = Image.new("L", (w, h), 0)                        # dark at the corners
+    ImageDraw.Draw(edge).ellipse([-w * 0.25, -h * 0.12, w * 1.25, h * 1.12], fill=255)
+    return Image.composite(im, Image.new("RGB", (w, h), NIGHT), edge.filter(ImageFilter.GaussianBlur(170)))
+
+
+def camera(ground, k, zoom=(1.06, 1.16), drift=(0.0, 0.0), punch=0.0):
+    """The frame, cut out of the ground. It pushes in for the whole scene and
+    lands with a small jolt on the cut."""
+    z = zoom[0] + (zoom[1] - zoom[0]) * k + punch
+    cw, ch = W * OVER / z / 1.02, H * OVER / z / 1.02
+    cx = ground.width / 2 + drift[0] * (k - 0.5) * 2
+    cy = ground.height / 2 + drift[1] * (k - 0.5) * 2
+    cx = min(max(cx, cw / 2), ground.width - cw / 2)
+    cy = min(max(cy, ch / 2), ground.height - ch / 2)
+    box = (cx - cw / 2, cy - ch / 2, cx + cw / 2, cy + ch / 2)
+    return ground.resize((W, H), Image.BILINEAR, box=box)
+
+
+# ---------------------------------------------------------------- sprites
+
+_MADE = {}
+
+
+def label(words, size, fill=PAPER, ink=NIGHT, tilt=-3.5, face=HEAVY):
+    """Words on a slanted plate with a hard shadow, like a broadcast strap."""
+    key = ("l", words, size, fill, ink, tilt, face)
+    if key not in _MADE:
+        ft = font(face, size)
+        tw, pad_x, pad_y = int(ft.getlength(words)), int(size * 0.34), int(size * 0.14)
+        w, h, lean = tw + pad_x * 2, int(size * 1.04) + pad_y * 2, int(size * 0.26)
+        plate = Image.new("RGBA", (w + lean + 16, h + 16), (0, 0, 0, 0))
+        d = ImageDraw.Draw(plate)
+        d.polygon([(lean + 12, 14), (w + lean + 12, 14), (w + 12, h + 14), (12, h + 14)], fill=(0, 0, 0, 170))
+        d.polygon([(lean, 0), (w + lean, 0), (w, h), (0, h)], fill=fill + (255,))
+        d.text((lean / 2 + pad_x, h / 2 + size * 0.03), words, font=ft, fill=ink, anchor="lm")
+        _MADE[key] = plate.rotate(tilt, expand=True, resample=Image.BICUBIC)
+    return _MADE[key]
+
+
+def glyph(words, size, fill=PAPER, face=SERIF, glow=None):
+    """Type big enough to be the picture, lit from behind in its own colour."""
+    key = ("g", words, size, fill, face, glow)
+    if key not in _MADE:
+        ft = font(face, size)
+        box = ft.getbbox(words, anchor="ls")
+        m = int(size * 0.28)
+        w, h = box[2] - box[0] + m * 2, box[3] - box[1] + m * 2
+        im = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        at = (m - box[0], m - box[1])
+        if glow:
+            halo = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+            ImageDraw.Draw(halo).text(at, words, font=ft, fill=glow + (230,), anchor="ls")
+            im = halo.filter(ImageFilter.GaussianBlur(size * 0.07))
+        d = ImageDraw.Draw(im)
+        d.text((at[0] + size * 0.022, at[1] + size * 0.03), words, font=ft, fill=(0, 0, 0, 220), anchor="ls")
+        d.text(at, words, font=ft, fill=fill + (255,), anchor="ls")
+        _MADE[key] = im
+    return _MADE[key]
+
+
+def put(frame, sprite, cx, cy, scale=1.0, alpha=1.0):
+    if alpha <= 0.01 or scale <= 0.01:
+        return
+    if abs(scale - 1) > 0.004:
+        sprite = sprite.resize((max(1, int(sprite.width * scale)), max(1, int(sprite.height * scale))),
+                               Image.BILINEAR)
+    if alpha < 0.995:
+        sprite = sprite.copy()
+        sprite.putalpha(sprite.getchannel("A").point(lambda v: int(v * alpha)))
+    frame.paste(sprite, (int(cx - sprite.width / 2), int(cy - sprite.height / 2)), sprite)
+
+
+def slam(frame, sprite, cx, cy, u, start, length=0.22):
+    """Arrives too big and lands hard."""
+    if u < start:
+        return False
+    k = (u - start) / length
+    put(frame, sprite, cx, cy, 1 + 1.1 * (1 - out_cubic(k)) if k < 1 else 1.0, clamp(k * 3))
+    return True
+
+
+def rise(frame, sprite, cx, cy, u, start, length=0.26, lift=70):
+    if u < start:
+        return False
+    k = clamp((u - start) / length)
+    put(frame, sprite, cx, cy + lift * (1 - back(k)), 1.0, clamp(k * 2.5))
+    return True
+
+
+def counter(d, cx, cy, value, u, start, size, fill, places=1, length=0.5, face=SERIF, prefix=""):
+    """A number that runs up to where it is going and stops dead."""
+    if u < start:
+        return
+    k = out_cubic((u - start) / length)
+    s = f"{prefix}{value * k:.{places}f}" if places else f"{prefix}{round(value * k)}"
+    ft = font(face, size * (1 + 0.08 * (1 - k)))
+    d.text((cx + size * 0.022, cy + size * 0.03), s, font=ft, fill=(0, 0, 0, 220), anchor="mm")
+    d.text((cx, cy), s, font=ft, fill=fill + (255,), anchor="mm")
+
+
+def portrait(shot, height, tint):
+    """The player, lit along his edge in the team's colour."""
+    if shot is None:
+        return None
+    k = height / shot.height
+    s = shot.resize((int(shot.width * k), height), Image.LANCZOS)
+    m = 40
+    out = Image.new("RGBA", (s.width + m * 2, s.height + m), (0, 0, 0, 0))
+    rim = Image.new("RGBA", out.size, tint + (0,))
+    a = Image.new("L", out.size, 0)
+    a.paste(s.getchannel("A"), (m, m))
+    rim.putalpha(a.filter(ImageFilter.GaussianBlur(20)).point(lambda v: min(255, int(v * 1.5))))
+    out = Image.alpha_composite(out, rim)
+    out.paste(s, (m, m), s)
+    foot = Image.linear_gradient("L").rotate(180).resize((out.width, int(out.height * 0.22)))
+    veil = Image.new("L", out.size, 255)
+    veil.paste(foot, (0, out.height - foot.height))
+    out.putalpha(ImageChops.multiply(out.getchannel("A"), veil))
+    return out
+
+
+# ----------------------------------------------------------------- scenes
+#
+# Each draws one beat. `u` is seconds into the beat and `on(word)` is when
+# the voice gets to that word, so the picture lands on the word and not
+# near it. Everything sits between y 210 and 1340: above is the app's own
+# header, below are the captions and then its buttons.
+
+def scene_hook(fr, d, u, p, f, on, c):
+    rise(fr, label(f"THE {f['them'].upper()}", 132), W / 2, 330, u, 0.0)
+    counter(d, W / 2, 640, f["allow"], u, on("give") , 400, c["accent"])
+    rise(fr, label("TD PASSES A GAME", 84, fill=NIGHT, ink=PAPER, tilt=2.5), W / 2, 890, u, on("touchdown"))
+    # A ladder of all 32, most to fewest, and where they stand on it.
+    t0 = on(ORDINAL[f["rank"]])
+    for i in range(32):
+        k = clamp((u - (t0 - 0.35) - i * 0.012) / 0.12)
+        if k <= 0:
+            continue
+        x = 86 + i * 28.6
+        mine = i == f["rank"] - 1
+        tall = (150 if mine else 62) * out_cubic(k)
+        d.rounded_rectangle([x, 1190 - tall, x + 20, 1190], 6,
+                            fill=(c["accent"] if mine and u >= t0 else (150, 160, 172)) + (255 if mine else 120,))
+    if u >= t0 - 0.35:
+        d.text((86, 1232), "MOST", font=font(WIDE, 30), fill=PAPER + (220,), anchor="lm")
+        d.text((W - 86, 1232), "FEWEST", font=font(WIDE, 30), fill=PAPER + (220,), anchor="rm")
+    slam(fr, label(f"{f['rank']}{'TH' if f['rank'] > 3 else ('ST', 'ND', 'RD')[f['rank'] - 1]} MOST IN FOOTBALL",
+                   96, fill=c["accent"]), W / 2, 1010, u, t0)
+
+
+def scene_bait(fr, d, u, p, f, on, c):
+    if c["big"] is not None:
+        k = back(clamp(u / 0.3), 1.4)
+        put(fr, c["big"], W / 2, 900 + 5 * math.sin(u * 2.6), 0.2 + 0.8 * k * (1 + 0.012 * c["beat"]), clamp(u * 6))
+    slam(fr, label(p["player_name"].upper(), 138), W / 2, 300, u, on(p["player_name"].split()[-1]) - 0.1)
+    t0 = on(two(f["ask"]))
+    slam(fr, label(f"{f['ask']} TOUCHDOWNS?", 150, fill=c["accent"], tilt=2.5), W / 2, 1150, u, t0)
+    rise(fr, label("EASY, RIGHT?", 92, fill=NIGHT, ink=PAPER), W / 2, 1300, u, on("easy"))
+
+
+def scene_turn(fr, d, u, p, f, on, c):
+    slam(fr, glyph("HOLD ON.", 210, face=HEAVY, glow=c["accent"]), W / 2, 330, u, 0.0)
+    form, line = p["form"], p["line"]
+    top = max(max(form), line) + 0.6
+    x0, wide, base, tall = 110, 860, 1120, 520
+    step = wide / len(form)
+    t0 = on("done") - 0.25
+    for i, v in enumerate(form):
+        k = out_cubic((u - t0 - i * 0.07) / 0.2)
+        if k <= 0:
+            continue
+        over = v > line
+        hgt = max(16, tall * v / top) * k
+        d.rounded_rectangle([x0 + i * step + 10, base - hgt, x0 + (i + 1) * step - 10, base], 12,
+                            fill=(PAPER if over else mixc(c["accent"], NIGHT, 0.25)) + (255,))
+        if k > 0.9:
+            d.text((x0 + (i + 0.5) * step, base - hgt - 34), f"{v:g}", font=font(WIDE, 44),
+                   fill=PAPER + (255,), anchor="mm")
+    ly = base - tall * line / top
+    reach = clamp((u - t0) / 0.5)
+    for x in range(int(x0), int(x0 + wide * reach), 36):
+        d.line([(x, ly), (x + 20, ly)], fill=GOLD + (255,), width=7)
+    if reach > 0.95:
+        d.text((x0 + wide + 12, ly), f"{line:g}", font=font(WIDE, 46), fill=GOLD + (255,), anchor="lm")
+    d.text((W / 2, base + 44), "HIS LAST TEN GAMES", font=font(WIDE, 34), fill=PAPER + (230,), anchor="mm") \
+        if u > t0 else None
+    slam(fr, label(f"{f['did']} OF {len(form)}", 170, fill=GOLD, tilt=-3.5), W / 2, 1270, u,
+         on(TIMES.get(f["did"], "times"), last=True))
+
+
+def scene_why(fr, d, u, p, f, on, c):
+    counter(d, W / 2, 420, f["avg"], u, on("averages"), 430, c["accent"])
+    rise(fr, label("TD PASSES A GAME", 92), W / 2, 690, u, on("a") - 0.05)
+    # The last twenty yards of the field, and how seldom he throws in them.
+    t0 = on("inside") - 0.2
+    if u >= t0:
+        k = out_cubic((u - t0) / 0.3)
+        x0, x1, y0, y1 = 110, 110 + 860 * k, 870, 1110
+        d.rounded_rectangle([x0, y0, x1, y1], 14, fill=mixc(c["accent"], NIGHT, 0.6) + (235,),
+                            outline=PAPER + (255,), width=5)
+        for i in range(1, 4):
+            x = x0 + 860 * i / 4
+            if x < x1:
+                d.line([(x, y0), (x, y1)], fill=PAPER + (150,), width=3)
+        if k > 0.9:
+            d.text((x0 + 26, y0 + 40), "INSIDE THE 20", font=font(WIDE, 38), fill=PAPER + (255,), anchor="lm")
+    counter(d, 800, 1000, f["zone"], u, on("twenty"), 170, PAPER)
+    rise(fr, label("THROWS A NIGHT", 84, fill=NIGHT, ink=PAPER, tilt=2.5), W / 2, 1250, u, on("times"))
+
+
+def scene_call(fr, d, u, p, f, on, c):
+    a, b = on("number"), on("line")
+    t0 = on(p["side"])
+    if c["big"] is not None:
+        put(fr, c["big"], W / 2, 860 + 5 * math.sin(u * 2.6), 0.66, clamp(u * 4) * 0.95)
+    rise(fr, label("OUR NUMBER", 70, fill=GOLD), 285, 262, u, a - 0.15)
+    counter(d, 285, 430, p["prior"], u, a, 236, GOLD)
+    rise(fr, label("THEIR LINE", 70, fill=NIGHT, ink=PAPER), 795, 262, u, b - 0.15)
+    counter(d, 795, 430, p["line"], u, b, 236, PAPER)
+    slam(fr, label(f"{p['side'].upper()} {p['line']:g}", 236, fill=c["accent"]), W / 2, 1110, u, t0, 0.2)
+    rise(fr, label(bv.SAY_UNIT[p["market_code"]].upper(), 84, tilt=2.5), W / 2, 1300, u, t0 + 0.25)
+
+
+def scene_catch(fr, d, u, p, f, on, c):
+    slam(fr, glyph(f"{p['price']:+d}", 380, fill=GOLD, glow=GOLD), W / 2, 420, u, on("minus") - 0.05)
+    rise(fr, label("THE PRICE", 84), W / 2, 700, u, 0.0)
+    # What the price asks for, and what we give it. Both, side by side.
+    t0 = on("catch") - 0.5
+    if u >= t0:
+        k = out_cubic((u - t0) / 0.5)
+        x0, wide, y = 110, 860, 960
+        d.rounded_rectangle([x0, y, x0 + wide, y + 70], 35, fill=(255, 255, 255, 46))
+        d.rounded_rectangle([x0, y, x0 + wide * f["need"] * k, y + 70], 35, fill=GOLD + (255,))
+        ours = x0 + wide * p["chance"]
+        if k > 0.8:
+            d.line([(ours, y - 34), (ours, y + 104)], fill=PAPER + (255,), width=8)
+            d.text((ours, y - 62), f"WE MAKE IT {p['chance']:.0%}", font=font(WIDE, 40),
+                   fill=PAPER + (255,), anchor="mm")
+    slam(fr, label(f"HAS TO HIT {f['need']:.1%} TO PAY", 82, fill=NIGHT, ink=PAPER, tilt=-2.5),
+         W / 2, 1180, u, on("catch"))
+
+
+def scene_end(fr, d, u, p, f, on, c):
+    slam(fr, glyph("PriorLine", 150, fill=GOLD, glow=GOLD), W / 2, 560, u, 0.0)
+    rise(fr, label("EVERY PICK GRADED IN PUBLIC", 76), W / 2, 800, u, 0.1)
+    rise(fr, label("LOSSES STAY UP", 76, fill=NIGHT, ink=PAPER, tilt=2.5), W / 2, 920, u, 0.2)
+    rise(fr, glyph("priorline.io", 120, fill=PAPER), W / 2, 1130, u, 0.3)
+    rise(fr, label("FREE. NO CARD.", 70, fill=GOLD), W / 2, 1290, u, 0.4)
+
+
+SCENES = {"hook": scene_hook, "bait": scene_bait, "turn": scene_turn, "why": scene_why,
+          "call": scene_call, "catch": scene_catch, "end": scene_end}
+
+
+def captions(d, t, lines, accent):
+    """The words as they are said, two or three at a time, the live one lit."""
+    for n, ws in enumerate(lines):
+        start = ws[0][0] - 0.03
+        end = lines[n + 1][0][0] - 0.03 if n + 1 < len(lines) else ws[-1][0] + ws[-1][1] + 0.25
+        if not start <= t < end:
+            continue
+        size = 104
+        words = [w.upper().strip(":") for _, _, w in ws]
+        ft = font(HEAVY, size)
+        gap = ft.getlength(" ") * 2.2
+        wide = sum(ft.getlength(w) for w in words) + gap * (len(words) - 1)
+        if wide > W - 120:
+            size *= (W - 120) / wide
+            ft = font(HEAVY, size)
+            gap = ft.getlength(" ") * 2.2
+            wide = sum(ft.getlength(w) for w in words) + gap * (len(words) - 1)
+        x = W / 2 - wide / 2
+        for (w0, wd, _), word in zip(ws, words):
+            ww = ft.getlength(word)
+            if t >= w0 - 0.03:
+                live = t < w0 + wd + 0.05
+                fs = size * (1 + 0.16 * max(0.0, 1 - (t - w0 + 0.03) / 0.14))
+                d.text((x + ww / 2, 1500), word, font=font(HEAVY, fs), anchor="ms",
+                       fill=(accent if live else PAPER) + (255,),
+                       stroke_width=max(5, int(fs * 0.09)), stroke_fill=(0, 0, 0, 255))
+            x += ww + gap
+        return
+
+
+# ------------------------------------------------------------------ voice
+
+def draft_marks(text, pace=190):
+    """Word times for a silent draft, as if said at `pace` words a minute."""
+    words = text.split()
+    weight = [len(re.sub(r"\W", "", w)) + 2 + (4 if w[-1] in ".?!" else 1.5 if w[-1] in ",:" else 0)
+              for w in words]
+    total = len(words) * 60 / pace
+    marks, t = [], 0.05
+    for w, k in zip(words, weight):
+        dur = total * k / sum(weight)
+        marks.append((t, dur * 0.85, w.strip(".,!?:")))
+        t += dur
+    return np.zeros(int(RATE * (t + 0.2))), marks
+
+
+def say(text, tmp, draft):
+    """The whole script in one take, so it runs on like speech and is not
+    seven separate readings. The money is set aside in the ledger first."""
+    if draft:
+        return draft_marks(text), 0.0
+    import marketing_research as research
+    con, cfg = research.db(), intel.config()["production"]
+    cost = len(text) / 1000 * cfg["voice_dollars_per_1000_chars"]
+    no = research.room(con, "voice", cost, cfg)
+    if no:
+        raise SystemExit(f"not voiced: {no}")
+    # A take is kept, so drawing the same words again costs nothing.
+    key = hashlib.sha1(json.dumps([text, VOICE, bv.VOICE["eleven"]]).encode()).hexdigest()[:16]
+    kept = bv.MODEL / "takes" / f"{key}.npz"
+    if kept.exists():
+        got = np.load(kept, allow_pickle=False)
+        return tighten(got["sound"].astype(float) / 32000, json.loads(str(got["marks"]))), 0.0
+    bv.ELEVEN_SETTINGS = VOICE
+    sound, marks = bv.eleven(text, bv.VOICE["eleven"], tmp, 0)
+    research.charge(con, "voice", f"reel {RENDERER}", cost, f"{len(text)} characters")
+    con.commit()
+    kept.parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(kept, sound=(np.clip(sound, -1, 1) * 32000).astype(np.int16),
+                        marks=json.dumps(marks))
+    return tighten(sound, marks), cost
+
+
+def tighten(sound, marks, most=0.34):
+    """Take the dead air out. The voice leaves a second and a half after a
+    line like "Hold on." and a viewer is gone in less. Every gap between two
+    words longer than `most` is cut down to it, from the middle, and the word
+    times move up with it."""
+    out, moved, at, lost = [], [], 0, 0.0
+    for i, (t, dur, word) in enumerate(marks):
+        if i:
+            gap = t - (marks[i - 1][0] + marks[i - 1][1])
+            if gap > most:
+                a = int((marks[i - 1][0] + marks[i - 1][1] + most / 2) * RATE)
+                b = int((t - most / 2) * RATE)
+                out.append(sound[at:a])
+                at, lost = b, lost + (b - a) / RATE
+        moved.append((t - lost, dur, word))
+    out.append(sound[at:])
+    return np.concatenate(out), moved
+
+
+def cut_beats(parts, marks):
+    """Hand each beat the words that are its own, by counting them."""
+    out, i = [], 0
+    for kind, text, facts in parts:
+        n = len(text.split())
+        out.append((kind, facts, marks[i:i + n]))
+        i += n
+    return out
+
+
+def check_sound(x, total):
+    """What the finished sound is like: dead air, clipping, range."""
+    step = RATE // 10
+    rms = np.array([np.sqrt((x[i:i + step] ** 2).mean()) for i in range(0, len(x) - step, step)])
+    db = 20 * np.log10(rms + 1e-9)
+    quiet, run, worst = db < -38, 0, 0
+    for q in quiet:
+        run = run + 1 if q else 0
+        worst = max(worst, run)
+    return {"seconds": round(total, 2), "peak": round(float(np.abs(x).max()), 3),
+            "clipped_samples": int((np.abs(x) >= 0.999).sum()),
+            "longest_quiet_seconds": round(worst / 10, 1),
+            "loudness_db_median": round(float(np.median(db)), 1),
+            "range_db_10_to_90": round(float(np.percentile(db, 90) - np.percentile(db, 10)), 1)}
+
+
+# ----------------------------------------------------------------- render
+
+def render(path, p, draft=False, fps=60, own=None):
+    parts = story(p)
+    text = " ".join(s for _, s, _ in parts)
+    with tempfile.TemporaryDirectory() as tmp:
+        (sound, marks), cost = say(text, tmp, draft)
+        if len(marks) != len(text.split()):
+            raise SystemExit(f"the voice gave {len(marks)} word times for {len(text.split())} words")
+        beats = cut_beats(parts, marks)
+        # A beat begins a breath before its first word. The last one is held
+        # just long enough to read.
+        starts = [0.0] + [b[2][0][0] - 0.10 for b in beats[1:]]
+        total = marks[-1][0] + marks[-1][1] + 0.7
+        ends = starts[1:] + [total]
+        home, away = bb.rgb(art.colours(p["team"])[0]), bb.rgb(art.colours(p["opponent"])[0])
+        accent = bb.rgb(art.colours(p["team"])[1])
+        cloth = bb.rgb(bb.CLOTH)
+        tints = {"hook": away, "bait": home, "turn": home, "why": home, "call": home,
+                 "catch": mixc(cloth, (20, 72, 59), 0.6), "end": cloth}
+        grounds = {t: stadium(t, seed=3) for t in set(tints.values())}
+        bright = {t: ImageEnhance.Brightness(g).enhance(1.35) for t, g in grounds.items()}
+        shot = art.headshot(p.get("headshot"))
+        look = {"accent": accent, "big": portrait(shot, 900, mixc(accent, PAPER, 0.35)),
+                "small": portrait(shot, 300, mixc(accent, PAPER, 0.35)), "beat": 0.0}
+        bug = glyph("PriorLine", 46, fill=GOLD)
+        rnd = random.Random(5)
+        dust = [(rnd.random(), rnd.random(), rnd.uniform(2, 5), rnd.uniform(0.02, 0.07)) for _ in range(46)]
+        lines = bv.chunks(marks, limit=13)
+        fx = []
+        for i, (kind, _, ws) in enumerate(beats):
+            if i:
+                fx.append((snd.whoosh(0.28), starts[i] - 0.10, 0.5))
+        silent_mp4 = Path(tmp) / "v.mp4"
+        out = imageio_ffmpeg.write_frames(
+            str(silent_mp4), (W, H), fps=fps, codec="libx264", quality=8, pix_fmt_in="rgb24",
+            pix_fmt_out="yuv420p", macro_block_size=8, ffmpeg_log_level="error")
+        out.send(None)
+        hits = set()                              # sounds are found by the scenes as they land things
+        try:
+            for n in range(int(total * fps)):
+                t = n / fps
+                i = max(j for j, s in enumerate(starts) if t >= s)
+                kind, facts, ws = beats[i]
+                u, span = t - starts[i], ends[i] - starts[i]
+                look["beat"] = beat = snd.pulse(t)
+
+                def on(word, last=False, _ws=ws, _s=starts[i]):
+                    got = [m[0] - _s for m in _ws if m[2].lower().strip(".,!?:") == str(word).lower()]
+                    return (got[-1] if last else got[0]) if got else 0.4
+
+                tint = tints[kind]
+                punch = 0.05 * (1 - out_cubic(u / 0.25))
+                side = (-1) ** i
+                a = camera(grounds[tint], u / span, drift=(26 * side, -18), punch=punch)
+                b = camera(bright[tint], u / span, drift=(26 * side, -18), punch=punch)
+                fr = Image.blend(a, b, 0.5 * beat)
+                d = ImageDraw.Draw(fr, "RGBA")
+                for x, y, r, v in dust:           # motes drifting up through the light
+                    yy = ((y - t * v) % 1) * H
+                    xx = x * W + 30 * math.sin(t * 0.7 + x * 9)
+                    d.ellipse([xx - r, yy - r, xx + r, yy + r], fill=(255, 255, 255, 46))
+                SCENES[kind](fr, d, u, p, facts, on, look)
+                d = ImageDraw.Draw(fr, "RGBA")
+                if kind != "end":
+                    captions(d, t, lines, accent)
+                    put(fr, bug, W / 2, 150)
+                d.text((W / 2, 1650), NOTICE, font=font("Archivo-100-500", 23), fill=(210, 210, 210, 200),
+                       anchor="mm")
+                d.rectangle([0, 0, W * t / total, 8], fill=GOLD + (255,))
+                if u < 0.14:                      # the cut: a flash that is gone in four frames
+                    fr = Image.blend(fr, Image.new("RGB", (W, H), PAPER), 0.5 * (1 - u / 0.14))
+                if kind == "call":
+                    k = u - on(p["side"])
+                    if 0 <= k < 0.3:              # the call lands and the frame takes the hit
+                        fr = ImageChops.offset(fr, int(20 * math.sin(k * 130) * (1 - k / 0.3)),
+                                               int(13 * math.cos(k * 110) * (1 - k / 0.3)))
+                    if ("call", i) not in hits and k >= -0.9:
+                        hits.add(("call", i))
+                        fx.append((snd.riser(), starts[i] + on(p["side"]) - 0.9, 0.45))
+                        fx.append((snd.impact(), starts[i] + on(p["side"]), 1.0))
+                out.send(fr.tobytes())
+        finally:
+            out.close()
+        # The other sounds, on the words they belong to.
+        for i, (kind, _, ws) in enumerate(beats):
+            s = starts[i]
+            word = {m[2].lower().strip(".,!?:"): m[0] for m in reversed(ws)}
+            if kind == "hook":
+                fx.append((snd.impact(), 0.02, 0.8))
+                fx.append((snd.ding(), word.get(ORDINAL[parts[0][2]["rank"]], s + 2.5), 0.4))
+            elif kind == "bait":
+                fx.append((snd.impact(), word.get(two(parts[0][2]["ask"]), s + 1.5), 0.7))
+            elif kind == "turn":
+                fx.append((snd.impact(), s + 0.02, 0.9))
+                for k in range(len(p["form"])):
+                    fx.append((snd.hat(), word.get("done", s + 0.8) - 0.25 + k * 0.07, 0.5))
+                fx.append((snd.ding(1318.5), ws[-1][0], 0.45))
+            elif kind == "why":
+                fx.append((snd.ding(1568.0), word.get("averages", s + 0.3) + 0.5, 0.3))
+            elif kind == "catch":
+                fx.append((snd.impact(), word.get("minus", s + 1.2), 0.85))
+            elif kind == "end":
+                fx.append((snd.impact(), s + 0.02, 0.8))
+        mixed = snd.mix(sound, total, fx, own)
+        mixed = mixed / max(1.0, float(np.abs(mixed).max()) / 0.97)
+        wav = Path(tmp) / "a.wav"
+        with wave.open(str(wav), "wb") as fh:
+            fh.setnchannels(1)
+            fh.setsampwidth(2)
+            fh.setframerate(RATE)
+            fh.writeframes((np.clip(mixed, -1, 1) * 32000).astype(np.int16).tobytes())
+        subprocess.run([bv.FFMPEG, "-y", "-loglevel", "error", "-i", str(silent_mp4), "-i", str(wav),
+                        "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-shortest", str(path)], check=True)
+    words = len(text.split())
+    spoke = marks[-1][0] + marks[-1][1] - marks[0][0]
+    made = {"renderer": RENDERER, "structure": "bait", "hook": "the case against, stated first",
+            "words": words, "words_per_minute": round(words / spoke * 60), "seconds": round(total, 1),
+            "scenes": len(parts), "seconds_per_scene": round(total / len(parts), 1), "fps": fps,
+            "captions": "word by word, 2-3 words, live word in team colour",
+            "transitions": "flash and camera jolt on every cut, shake on the call",
+            "camera": "push in 10% a scene with drift", "voice_settings": None if draft else VOICE,
+            "outro_seconds": round(total - starts[-1], 1), "sound": check_sound(mixed, total),
+            "voice_dollars": round(cost, 3)}
+    path.with_suffix(".txt").write_text("\n\n".join(s for _, s, _ in parts) + "\n", encoding="utf-8")
+    path.with_suffix(".json").write_text(json.dumps(made, indent=2) + "\n", encoding="utf-8")
+    if not draft:
+        intel.register(path, {
+            "format": "pick", "objective": "explain a pick before the game, as a story",
+            "player": p["player_name"], "team": p.get("team"), "game": p.get("game"),
+            "market": p["market_code"], "side": p["side"], "tier": p.get("tier"), "script": text,
+            "parts": [s for _, s, _ in parts], "seconds": total, "scenes": [k for k, _, _ in parts],
+            "evidence": ["opponent rank", "last ten", "average", "inside the 20", "price needed"],
+            "against": 2, "voice": bv.VOICE["eleven"], "music": own is not None, "variants": made,
+            "facts": {"line": p.get("line"), "prior": p.get("prior"), "chance": p.get("chance")}})
+    return made
+
+
+def selftest():
+    assert spoken(2.5) == "two and a half" and spoken(2.0) == "two" and spoken(3.8) == "about four"
+    assert price_said(-220) == "minus two twenty" and price_said(150) == "plus one fifty"
+    assert abs(needed(-220) - 0.6875) < 1e-9 and abs(needed(150) - 0.4) < 1e-9
+    # A second and a half of nothing between two words comes down to a third of one.
+    sound = np.ones(RATE * 3)
+    got, marks = tighten(sound, [(0.0, 0.5, "hold"), (2.0, 0.5, "on")])
+    assert abs(len(got) / RATE - (3 - 1.5 + 0.34)) < 0.01 and abs(marks[1][0] - 0.84) < 0.01
+    beats = cut_beats([("a", "one two", {}), ("b", "three", {})], [(0, 1, "one"), (1, 1, "two"), (2, 1, "three")])
+    assert [len(b[2]) for b in beats] == [2, 1]
+    print("selftest passed")
+
+
+def main():
+    if "--selftest" in __import__("sys").argv:
+        return selftest()
+    ap = argparse.ArgumentParser()
+    ap.add_argument("folder")
+    ap.add_argument("--player", required=True)
+    ap.add_argument("--draft", action="store_true", help="silent and free")
+    ap.add_argument("--fps", type=int, default=60)
+    a = ap.parse_args()
+    folder = Path(a.folder)
+    picks = json.loads((folder / "posted.json").read_text(encoding="utf-8"))["picks"]
+    p = next((x for x in picks if x["player_name"].lower() == a.player.lower()), None)
+    if p is None:
+        raise SystemExit(f"no pick on {a.player} in {folder}")
+    name = re.sub(r"[^a-z]+", "-", p["player_name"].lower()).strip("-")
+    path = folder / f"reel-{name}{'-draft' if a.draft else ''}.mp4"
+    made = render(path, p, draft=a.draft, fps=a.fps)
+    print(json.dumps(made, indent=2))
+    print(f"written to {path}")
+
+
+if __name__ == "__main__":
+    main()

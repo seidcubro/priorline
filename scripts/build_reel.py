@@ -51,8 +51,11 @@ OVER = 1.22                       # the ground is drawn this much bigger than th
 RATE = snd.RATE
 GOLD, PAPER, NIGHT = bb.rgb(bb.GOLD), (244, 240, 230), (7, 9, 11)
 HEAVY, WIDE, SERIF = "Archivo-62-700", "Archivo-78-800", "Besley-900"
-VOICE = {"stability": 0.30, "similarity_boost": 0.8, "style": 0.70, "use_speaker_boost": True,
-         "speed": 1.12}
+# Liam: young, energetic, made for this. The other videos use Chris, who is
+# middle-aged and calm, and read this script like a list.
+VOICE_ID = "TX3LPaxmHKxFdv7VOQHJ"
+VOICE = {"stability": 0.22, "similarity_boost": 0.8, "style": 0.90, "use_speaker_boost": True,
+         "speed": 1.10}
 NOTICE = "21+. Projections, not betting advice. Gambling problem? Call 1-800-GAMBLER."
 ONES = ("zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen "
         "fifteen sixteen seventeen eighteen nineteen").split()
@@ -110,19 +113,19 @@ def story(p):
     f = {"rank": rank, "them": them, "allow": allow, "avg": avg, "zone": zone, "ask": ask,
          "did": did, "need": needed(p["price"])}
     return [
-        ("hook", f"The {them} give up {spoken(allow)} touchdown passes a game. "
-                 f"{ORDINAL[rank].title()} most in football.", f),
-        ("bait", f"And {p['player_name']} gets them {day} night. So, {two(ask)} touchdowns? "
-                 f"Easy, right?", f),
-        ("turn", f"Hold on. He's done that {often} in his last {two(len(p['form']))}. "
-                 f"{often.title()}.", f),
-        ("why", f"He averages {spoken(avg)} a game, and he only throws inside the twenty "
-                f"{spoken(zone)} times a night.", f),
-        ("call", f"Our number: {spoken(p['prior'])}. The line: {spoken(p['line'])}. "
-                 f"PriorLine says {p['side']}.", f),
-        ("catch", f"Now look at the price. {price_said(p['price']).capitalize()}. "
-                  f"That's the catch.", f),
-        ("end", "PriorLine. Our prior. Their line.", f),
+        ("hook", f"Okay, so the {them} give up {spoken(allow)} touchdown passes a game, "
+                 f"that's {ORDINAL[rank]} most in football,", f),
+        ("bait", f"and {p['player_name']} gets them {day} night! So {two(ask)} touchdowns "
+                 f"should be easy, right?", f),
+        ("turn", f"Well, hold on, because he's only done that {often} in his last "
+                 f"{two(len(p['form']))} games. {often.title()}!", f),
+        ("why", f"He averages {spoken(avg)} a game, and he barely throws inside the twenty, "
+                f"only {spoken(zone)} times a night.", f),
+        ("call", f"So our number comes out at {spoken(p['prior'])}, the line is sitting at "
+                 f"{spoken(p['line'])}, and that's why we're on the {p['side']}.", f),
+        ("catch", f"Here's the catch, though. The price is {price_said(p['price'])}, so "
+                  f"you're paying up for it.", f),
+        ("end", "That's PriorLine. Our prior, their line.", f),
     ]
 
 
@@ -366,7 +369,7 @@ def scene_bait(fr, d, u, p, f, on, c):
     if c["big"] is not None:
         k = back(clamp(u / 0.3), 1.4)
         put(fr, c["big"], W / 2, 900 + 5 * math.sin(u * 2.6), 0.2 + 0.8 * k * (1 + 0.012 * c["beat"]), clamp(u * 6))
-    slam(fr, label(p["player_name"].upper(), 138), W / 2, 300, u, on(p["player_name"].split()[-1]) - 0.1)
+    slam(fr, label(p["player_name"].upper(), 138), W / 2, 300, u, 0.0)
     t0 = on(two(f["ask"]))
     slam(fr, label(f"{f['ask']} TOUCHDOWNS?", 150, fill=c["accent"], tilt=2.5), W / 2, 1150, u, t0)
     rise(fr, label("EASY, RIGHT?", 92, fill=NIGHT, ink=PAPER), W / 2, 1300, u, on("easy"))
@@ -439,7 +442,7 @@ def scene_catch(fr, d, u, p, f, on, c):
     slam(fr, glyph(f"{p['price']:+d}", 380, fill=GOLD, glow=GOLD), W / 2, 420, u, on("minus") - 0.05)
     rise(fr, label("THE PRICE", 84), W / 2, 700, u, 0.0)
     # What the price asks for, and what we give it. Both, side by side.
-    t0 = on("catch") - 0.5
+    t0 = on("paying") - 0.4
     if u >= t0:
         k = out_cubic((u - t0) / 0.5)
         x0, wide, y = 110, 860, 960
@@ -451,7 +454,7 @@ def scene_catch(fr, d, u, p, f, on, c):
             d.text((ours, y - 62), f"WE MAKE IT {p['chance']:.0%}", font=font(WIDE, 40),
                    fill=PAPER + (255,), anchor="mm")
     slam(fr, label(f"HAS TO HIT {f['need']:.1%} TO PAY", 82, fill=NIGHT, ink=PAPER, tilt=-2.5),
-         W / 2, 1180, u, on("catch"))
+         W / 2, 1180, u, on("paying"))
 
 
 def scene_end(fr, d, u, p, f, on, c):
@@ -524,13 +527,13 @@ def say(text, tmp, draft):
     if no:
         raise SystemExit(f"not voiced: {no}")
     # A take is kept, so drawing the same words again costs nothing.
-    key = hashlib.sha1(json.dumps([text, VOICE, bv.VOICE["eleven"]]).encode()).hexdigest()[:16]
+    key = hashlib.sha1(json.dumps([text, VOICE, VOICE_ID]).encode()).hexdigest()[:16]
     kept = bv.MODEL / "takes" / f"{key}.npz"
     if kept.exists():
         got = np.load(kept, allow_pickle=False)
         return tighten(got["sound"].astype(float) / 32000, json.loads(str(got["marks"]))), 0.0
     bv.ELEVEN_SETTINGS = VOICE
-    sound, marks = bv.eleven(text, bv.VOICE["eleven"], tmp, 0)
+    sound, marks = bv.eleven(text, VOICE_ID, tmp, 0)
     research.charge(con, "voice", f"reel {RENDERER}", cost, f"{len(text)} characters")
     con.commit()
     kept.parent.mkdir(parents=True, exist_ok=True)
@@ -585,6 +588,19 @@ def check_sound(x, total):
 
 
 # ----------------------------------------------------------------- render
+
+def my_track(given=None):
+    """The beat this machine is set to use (marketing/.cache/produce.json),
+    and the picture set to move in its time."""
+    kept = bv.MODEL / "produce.json"
+    name = given or (json.loads(kept.read_text(encoding="utf-8")).get("music") if kept.exists() else None)
+    if not name or not Path(name).exists():
+        return None
+    own = bv.decode(name)
+    bpm, first = snd.tempo(own)
+    snd.BEAT, snd.OFFSET = 60.0 / bpm, first
+    return own
+
 
 def render(path, p, draft=False, fps=60, own=None):
     parts = story(p)
@@ -706,6 +722,8 @@ def render(path, p, draft=False, fps=60, own=None):
             "captions": "word by word, 2-3 words, live word in team colour",
             "transitions": "flash and camera jolt on every cut, shake on the call",
             "camera": "push in 10% a scene with drift", "voice_settings": None if draft else VOICE,
+            "voice": None if draft else VOICE_ID, "music": "own track" if own is not None else "made beat",
+            "register": "a friend, in sentences",
             "outro_seconds": round(total - starts[-1], 1), "sound": check_sound(mixed, total),
             "voice_dollars": round(cost, 3)}
     path.with_suffix(".txt").write_text("\n\n".join(s for _, s, _ in parts) + "\n", encoding="utf-8")
@@ -717,7 +735,7 @@ def render(path, p, draft=False, fps=60, own=None):
             "market": p["market_code"], "side": p["side"], "tier": p.get("tier"), "script": text,
             "parts": [s for _, s, _ in parts], "seconds": total, "scenes": [k for k, _, _ in parts],
             "evidence": ["opponent rank", "last ten", "average", "inside the 20", "price needed"],
-            "against": 2, "voice": bv.VOICE["eleven"], "music": own is not None, "variants": made,
+            "against": 2, "voice": VOICE_ID, "music": own is not None, "variants": made,
             "facts": {"line": p.get("line"), "prior": p.get("prior"), "chance": p.get("chance")}})
     return made
 
@@ -743,6 +761,7 @@ def main():
     ap.add_argument("--player", required=True)
     ap.add_argument("--draft", action="store_true", help="silent and free")
     ap.add_argument("--fps", type=int, default=60)
+    ap.add_argument("--music", help="a track of my own; the machine's usual one if not given")
     a = ap.parse_args()
     folder = Path(a.folder)
     picks = json.loads((folder / "posted.json").read_text(encoding="utf-8"))["picks"]
@@ -751,7 +770,7 @@ def main():
         raise SystemExit(f"no pick on {a.player} in {folder}")
     name = re.sub(r"[^a-z]+", "-", p["player_name"].lower()).strip("-")
     path = folder / f"reel-{name}{'-draft' if a.draft else ''}.mp4"
-    made = render(path, p, draft=a.draft, fps=a.fps)
+    made = render(path, p, draft=a.draft, fps=a.fps, own=my_track(a.music))
     print(json.dumps(made, indent=2))
     print(f"written to {path}")
 

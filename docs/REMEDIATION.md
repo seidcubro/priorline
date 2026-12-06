@@ -281,7 +281,17 @@ once. `prop_edges_history` is never written to. Running once with
 | Test | Proven |
 |---|---|
 | Two books on one prop, one pulled four days early at a better price: the record takes the one still posted; the dry run leaves no table, column or row behind; twice is the same as once; the old rule gives the old row back; history is byte for byte the same throughout | Run against a real database (`tests/integration/test_grading_db.py`) |
-| The dry run and the first real run on the server | Not yet |
+| The dry run on the server, 6 December 2026 | Live: 148 picks would change, none graded for the first time |
+| The first real run on the server | Not yet |
+
+The dry run, on 4,836 graded live picks: 145 of the 148 take another price,
+67 another line, 39 another tier, 9 the other side, and 14 turn a win into
+a loss or a loss into a win. Every pick together stays at 51.8% against
+54.3% needed. Elite goes from 491 picks at 53.2% against 55.7% to 479 at
+53.2% against 55.9%; strong from 654 at 56.3% against 57.6% to 648 at 56.3%
+against 57.7%. So the old rule flattered the record by about a tenth of a
+point of needed rate, not the half point the snapshot script suggested.
+The change is right and it is small.
 
 Not done, and it should be said: the site still has one record. A separate
 record of only what was posted to Instagram, at the price in the post, does

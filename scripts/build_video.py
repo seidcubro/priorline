@@ -76,6 +76,7 @@ VOICES = ("am_michael", "am_fenrir", "am_puck", "am_liam", "am_eric", "am_adam",
           "am_echo", "am_onyx", "af_heart", "af_bella")
 ENGINE = ["kokoro"]
 # How the ElevenLabs voice reads. build_reel.py sets its own, faster one.
+ELEVEN_MODEL = "eleven_multilingual_v2"
 ELEVEN_SETTINGS = {"stability": 0.35, "similarity_boost": 0.8, "style": 0.55,
                    "use_speaker_boost": True}
 MODEL = Path(__file__).resolve().parent.parent / "marketing" / ".cache"
@@ -248,7 +249,7 @@ def eleven(line, voice, tmp, i):
     if not key:
         raise SystemExit("no ElevenLabs key: set ELEVENLABS_API_KEY, or save the "
                          f"key on one line in {kept}")
-    body = json.dumps({"text": line, "model_id": "eleven_multilingual_v2",
+    body = json.dumps({"text": line, "model_id": ELEVEN_MODEL,
                        "voice_settings": ELEVEN_SETTINGS})
     req = urllib.request.Request(
         f"https://api.elevenlabs.io/v1/text-to-speech/{voice}/with-timestamps",

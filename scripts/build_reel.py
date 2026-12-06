@@ -54,8 +54,13 @@ HEAVY, WIDE, SERIF = "Archivo-62-700", "Archivo-78-800", "Besley-900"
 # Liam: young, energetic, made for this. The other videos use Chris, who is
 # middle-aged and calm, and read this script like a list.
 VOICE_ID = "TX3LPaxmHKxFdv7VOQHJ"
-VOICE = {"stability": 0.22, "similarity_boost": 0.8, "style": 0.90, "use_speaker_boost": True,
-         "speed": 1.10}
+# The expressive model, at its loosest setting. The older model read every
+# sentence at one height however far its style was turned up.
+VOICE_MODEL = "eleven_v3"
+VOICE = {"stability": 0.0}
+# How a beat is to be said. The model acts on these and does not say them.
+DIRECT = {"hook": "[excited]", "bait": "[excited]", "turn": "[skeptical]", "why": "[matter-of-fact]",
+          "call": "[excited]", "catch": "[serious]", "end": "[confident]"}
 NOTICE = "21+. Projections, not betting advice. Gambling problem? Call 1-800-GAMBLER."
 ONES = ("zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen "
         "fifteen sixteen seventeen eighteen nineteen").split()
@@ -515,26 +520,28 @@ def draft_marks(text, pace=190):
     return np.zeros(int(RATE * (t + 0.2))), marks
 
 
-def say(text, tmp, draft):
+def say(text, tmp, draft, voiced=None):
     """The whole script in one take, so it runs on like speech and is not
     seven separate readings. The money is set aside in the ledger first."""
     if draft:
         return draft_marks(text), 0.0
     import marketing_research as research
     con, cfg = research.db(), intel.config()["production"]
-    cost = len(text) / 1000 * cfg["voice_dollars_per_1000_chars"]
+    voiced = voiced or text
+    cost = len(voiced) / 1000 * cfg["voice_dollars_per_1000_chars"]
     no = research.room(con, "voice", cost, cfg)
     if no:
         raise SystemExit(f"not voiced: {no}")
     # A take is kept, so drawing the same words again costs nothing.
-    key = hashlib.sha1(json.dumps([text, VOICE, VOICE_ID]).encode()).hexdigest()[:16]
+    key = hashlib.sha1(json.dumps([voiced, VOICE, VOICE_ID, VOICE_MODEL]).encode()).hexdigest()[:16]
     kept = bv.MODEL / "takes" / f"{key}.npz"
     if kept.exists():
         got = np.load(kept, allow_pickle=False)
         return tighten(got["sound"].astype(float) / 32000, json.loads(str(got["marks"]))), 0.0
-    bv.ELEVEN_SETTINGS = VOICE
-    sound, marks = bv.eleven(text, VOICE_ID, tmp, 0)
-    research.charge(con, "voice", f"reel {RENDERER}", cost, f"{len(text)} characters")
+    bv.ELEVEN_SETTINGS, bv.ELEVEN_MODEL = VOICE, VOICE_MODEL
+    sound, marks = bv.eleven(voiced, VOICE_ID, tmp, 0)
+    marks = [m for m in marks if not m[2].startswith("[")]
+    research.charge(con, "voice", f"reel {RENDERER}", cost, f"{len(voiced)} characters")
     con.commit()
     kept.parent.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(kept, sound=(np.clip(sound, -1, 1) * 32000).astype(np.int16),
@@ -542,7 +549,7 @@ def say(text, tmp, draft):
     return tighten(sound, marks), cost
 
 
-def tighten(sound, marks, most=0.34):
+def tighten(sound, marks, most=0.45):
     """Take the dead air out. The voice leaves a second and a half after a
     line like "Hold on." and a viewer is gone in less. Every gap between two
     words longer than `most` is cut down to it, from the middle, and the word
@@ -593,10 +600,13 @@ def my_track(given=None):
     """The beat this machine is set to use (marketing/.cache/produce.json),
     and the picture set to move in its time."""
     kept = bv.MODEL / "produce.json"
-    name = given or (json.loads(kept.read_text(encoding="utf-8")).get("music") if kept.exists() else None)
+    cfg = json.loads(kept.read_text(encoding="utf-8")) if kept.exists() else {}
+    name = given or cfg.get("music")
     if not name or not Path(name).exists():
         return None
-    own = bv.decode(name)
+    # "music_start" is where the drop is, in seconds: the intro and the
+    # producer's tag before it are never played.
+    own = bv.decode(name)[int(RATE * (0 if given else cfg.get("music_start", 0))):]
     bpm, first = snd.tempo(own)
     snd.BEAT, snd.OFFSET = 60.0 / bpm, first
     return own
@@ -606,7 +616,8 @@ def render(path, p, draft=False, fps=60, own=None):
     parts = story(p)
     text = " ".join(s for _, s, _ in parts)
     with tempfile.TemporaryDirectory() as tmp:
-        (sound, marks), cost = say(text, tmp, draft)
+        (sound, marks), cost = say(text, tmp, draft,
+                                   " ".join(f"{DIRECT[k]} {s}" for k, s, _ in parts))
         if len(marks) != len(text.split()):
             raise SystemExit(f"the voice gave {len(marks)} word times for {len(text.split())} words")
         beats = cut_beats(parts, marks)
@@ -746,7 +757,7 @@ def selftest():
     assert abs(needed(-220) - 0.6875) < 1e-9 and abs(needed(150) - 0.4) < 1e-9
     # A second and a half of nothing between two words comes down to a third of one.
     sound = np.ones(RATE * 3)
-    got, marks = tighten(sound, [(0.0, 0.5, "hold"), (2.0, 0.5, "on")])
+    got, marks = tighten(sound, [(0.0, 0.5, "hold"), (2.0, 0.5, "on")], most=0.34)
     assert abs(len(got) / RATE - (3 - 1.5 + 0.34)) < 0.01 and abs(marks[1][0] - 0.84) < 0.01
     beats = cut_beats([("a", "one two", {}), ("b", "three", {})], [(0, 1, "one"), (1, 1, "two"), (2, 1, "three")])
     assert [len(b[2]) for b in beats] == [2, 1]

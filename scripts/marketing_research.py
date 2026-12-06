@@ -313,7 +313,7 @@ MIN_SCORE = 4             # a headline scoring under this is not fetched
 FEED_BYTES = 2_500_000
 PAGE_CHARS = 200_000      # of a fetched page, kept for checking quotations
 EXTRACT_CHARS = 5000      # of a page, sent to the model
-READ_TOKENS = 900         # the most the model may write about one page
+READ_TOKENS = 2500        # the most the model may write about one page; 900 cut 7 replies of 8
 WEIGH_TOKENS = 2500       # the most it may write weighing the findings
 WEIGH_NOTES = 20          # findings weighed in one call
 FRESH_DAYS = 45           # a page older than this is not read
@@ -736,11 +736,12 @@ def weekly(con=None, make=None, fetch=fetch_raw):
 def calls(con, limit=30):
     """What each model call was allowed to cost and what it did cost."""
     out = [f"{'when':<20}{'stage':<7}{'model':<18}{'sent':>8}{'in':>8}{'out':>6}"
-           f"{'ceiling':>10}{'cost':>10}  stop"]
+           f"{'chars':>7}{'ceiling':>10}{'cost':>10}  stop"]
     for r in con.execute("SELECT * FROM research_calls ORDER BY id DESC LIMIT ?", (limit,)):
         out.append(f"{r['at']:<20}{r['stage']:<7}{r['model']:<18}{r['sent_bytes'] or 0:>8}"
                    f"{r['input_tokens'] or 0:>8}{r['output_tokens'] or 0:>6}"
-                   f"{r['set_aside'] or 0:>10.4f}{r['dollars'] or 0:>10.4f}  {r['stop_reason']}")
+                   f"{len(r['reply'] or ''):>7}{r['set_aside'] or 0:>10.4f}{r['dollars'] or 0:>10.4f}"
+                   f"  {r['stop_reason']}")
     over = con.execute("SELECT COUNT(*) n FROM research_calls WHERE dollars > set_aside + 1e-9 "
                        "AND stop_reason != 'failed'").fetchone()["n"]
     out.append(f"{over} call(s) cost more than their ceiling")

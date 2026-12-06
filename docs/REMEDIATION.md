@@ -207,7 +207,30 @@ looked best at any point in the week, and its price, side and tier then,
 and not what was on the board on game day. I do not know how often the two
 differ: the dump has twelve rows of board history.
 `lab/training/research_record_snapshot.py` measures it on the server,
-read-only. Until it is run this is a question, not a finding.
+read-only.
+
+Run on the server on 6 December 2026, on 4,517 graded live picks of 2026.
+A pick is on a median of one board and at most four. No pick was recorded
+from a board built after kickoff. The record's row is not the last board's
+row in 15.3% of picks: another line in 6.6%, another price in 13.9%,
+another tier in 2.3%, the other side in 0.5%. The record's price needs less
+than the last board's did in 9.9%.
+
+| | Picks | Hit | Needed | Hit less needed |
+|---|---|---|---|---|
+| Elite, as the record has it | 389 | 53.5% | 56.9% | -3.4 |
+| Elite, graded at the last board | 373 | 54.4% | 57.2% | -2.8 |
+| Strong, as the record has it | 610 | 57.0% | 57.9% | -0.9 |
+| Strong, graded at the last board | 581 | 55.9% | 58.0% | -2.1 |
+| Every tier, as the record has it | 4,517 | 52.0% | 54.4% | -2.3 |
+| Every tier, graded at the last board | 4,517 | 51.7% | 54.5% | -2.8 |
+
+So it is a finding. Over every pick the record reads about half a point
+better than what was on the board at kickoff, and strong reads more than a
+point better. Elite goes the other way, on 36 picks that are elite in one
+and not the other, which is too few to read. Nothing was changed: grading
+the last board would rewrite about 690 stored rows and move the numbers on
+the site, so it waits for my say.
 
 ### The quarterback rushing rule
 
@@ -322,7 +345,14 @@ and every finding from one says so.
 |---|---|
 | Three listed, one fetched, the repeat dropped, the off-subject one never fetched; the page's own instructions are not followed; a quotation not on the page is unproven; no call costs more than its ceiling even written to its limit; a second run pays for nothing; a failure at the last stage resumes there; no money, no call; local addresses refused | Tested |
 | The free stages against the real feeds, no model: 155 listed, 6 fetched in 8 seconds | Run on my machine |
-| One live run with a model | Not yet |
+| One live run with a model, 6 December 2026: 125 new on the feeds, 8 fetched, 8 read, 2 findings kept, 1 unproven, $0.0053, no call over its ceiling | Live |
+
+That run also showed a fault. Seven of the eight page replies stopped at
+their 900 token limit, so most pages gave nothing. The limit is now 2,500
+(a week's ceiling is still about two cents) and `calls` prints how long each
+reply was. Those seven pages are marked read and are not read again; their
+replies are kept whole. Whether 2,500 is enough is not known until the next
+run.
 
 ### What the replay showed
 
@@ -339,9 +369,10 @@ still holds zero. Nothing on the site was changed.
 
 ## Still to be seen on the server
 
-1. The hourly timer firing on its own on the new code. It last fired eight
-   minutes before the deploy.
+1. Done, 6 December 2026: the hourly timer fired on its own at 17:20 UTC on
+   the new code.
 2. Done: see S1.
 3. The hourly job skipping, not failing, with the API container stopped (A11).
 4. A backup from Drive opening and counting the same as the server.
-5. A weekly reading that ends with a list.
+5. A weekly reading that ends with a list: done by hand on 6 December. Not
+   yet seen from the timer, and not yet with whole replies.

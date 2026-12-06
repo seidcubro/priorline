@@ -589,21 +589,44 @@ def ask(con, api, cfg, stage, model, system, user, out_tokens, url=None):
     return text, None
 
 
+# Pages to read: the ones just fetched, and the ones whose single reading was
+# cut short, whatever they were marked then.
+DUE = """
+SELECT s.url, s.title, s.text FROM research_sources s
+WHERE s.text IS NOT NULL AND (s.status = 'fetched' OR (
+    s.status IN ('read', 'cut')
+    AND (SELECT COUNT(*) FROM research_calls c WHERE c.url = s.url AND c.stage = 'read'
+         AND c.stop_reason != 'failed') = 1
+    AND (SELECT c.stop_reason FROM research_calls c WHERE c.url = s.url AND c.stage = 'read'
+         ORDER BY c.id DESC LIMIT 1) = 'max_tokens'))
+ORDER BY s.status = 'fetched' DESC, s.score DESC
+"""
+
+
 def read_pages(con, api, cfg):
     """Stages 5 and 7. One small call a page, and each finding's quotation
-    checked against the words that were fetched. A page is marked read as soon
-    as its call comes back, so it is never paid for twice."""
+    checked against the words that were fetched. A page is marked as soon as
+    its call comes back: read, or cut if the reply ran out of room. A cut page
+    is not finished. It is read once more and never a third time."""
     read = 0
     system = READ.format(areas=", ".join(strategy.AREAS))
-    for r in con.execute("SELECT url, title, text FROM research_sources WHERE status = 'fetched' "
-                         "ORDER BY score DESC").fetchall():
+    for r in con.execute(DUE).fetchall():
         user = f"PAGE: {r['title']}\nADDRESS: {r['url']}\n\n{extract(r['text'])}"
         text, no = ask(con, api, cfg, "read", cfg["daily_model"], system, user, READ_TOKENS, r["url"])
         if text is None:
             return read, no
-        for f in parse(text)[:2]:
+        tried = con.execute("SELECT stop_reason FROM research_calls WHERE url = ? AND stage = 'read' "
+                            "AND stop_reason != 'failed' ORDER BY id", (r["url"],)).fetchall()
+        cut = tried[-1]["stop_reason"] == "max_tokens"
+        # Nothing is taken from a reply that was cut the first time: the page
+        # is read again and that reading is the one that counts.
+        first_cut = cut and len(tried) == 1
+        con.execute("DELETE FROM research_notes WHERE url = ? AND filed IS NULL", (r["url"],))
+        had = {n["quote"] for n in con.execute(
+            "SELECT quote FROM research_notes WHERE url = ?", (r["url"],))}
+        for f in ([] if first_cut else parse(text)[:2]):
             need = ("statement", "quote", "evidence", "limitations", "confidence")
-            if any(not str(f.get(k) or "").strip() for k in need):
+            if any(not str(f.get(k) or "").strip() for k in need) or str(f["quote"])[:400] in had:
                 continue
             area = f.get("area") if f.get("area") in strategy.AREAS else "method"
             con.execute(
@@ -612,7 +635,8 @@ def read_pages(con, api, cfg):
                 (r["url"], intel.stamp(), str(f["statement"])[:600], str(f["quote"])[:400],
                  str(f["evidence"])[:800], str(f["limitations"])[:600],
                  str(f["confidence"])[:120], area, 1 if says(r["text"], f["quote"]) else 0))
-        con.execute("UPDATE research_sources SET status = 'read' WHERE url = ?", (r["url"],))
+        con.execute("UPDATE research_sources SET status = ? WHERE url = ?",
+                    ("cut" if cut else "read", r["url"]))
         con.commit()
         read += 1
     return read, None
@@ -875,9 +899,17 @@ def selftest(tmp):
     api.long = True                       # every reply runs to its limit: the dearest case
     before = spent(con, "research")
     said = weekly(con, api, fetch)
-    assert said.startswith("3 new on the feeds, 1 fetched, 1 read, 1 finding(s) weighed and kept, "
+    # A reply that ran out of room is not a reading: nothing is taken from it.
+    assert said.startswith("3 new on the feeds, 1 fetched, 1 read, 0 finding(s)"), said
+    assert api.asked == ["read"], api.asked
+    assert con.execute("SELECT status FROM research_sources WHERE url = 'https://example.org/study'"
+                       ).fetchone()["status"] == "cut"
+    # It is read once more, without being fetched again, and that one counts.
+    n = len(fetched)
+    said = weekly(con, api, fetch)
+    assert said.startswith("0 new on the feeds, 0 fetched, 1 read, 1 finding(s) weighed and kept, "
                            "1 unproven"), said
-    assert api.asked == ["read", "weigh"], api.asked
+    assert api.asked == ["read", "read", "weigh"] and "https://example.org/study" not in fetched[n:]
     assert "https://example.org/money" not in fetched       # not about the subject: never fetched
     assert con.execute("SELECT status FROM research_sources WHERE url = 'https://example.org/copy'"
                        ).fetchone()["status"] == "repeat"
@@ -889,7 +921,7 @@ def selftest(tmp):
     # No call cost more than was set aside for it, even written to its limit,
     # nothing is left set aside, and every reply is kept whole.
     made = con.execute("SELECT * FROM research_calls").fetchall()
-    assert len(made) == 2 and all(c["dollars"] <= c["set_aside"] + 1e-12 for c in made)
+    assert len(made) == 3 and all(c["dollars"] <= c["set_aside"] + 1e-12 for c in made)
     assert all(c["reply"].startswith("```json") and c["stop_reason"] == "max_tokens" for c in made)
     assert not con.execute("SELECT 1 FROM spend WHERE detail LIKE 'set aside%'").fetchone()
     assert abs(spent(con, "research") - before - sum(c["dollars"] for c in made)) < 1e-4
@@ -900,11 +932,13 @@ def selftest(tmp):
           "objective": "o"}]
     got = content.score(con, c)[0]
     assert got["evidence"] == content.TRUST["external"] and "outside source" in got["rationale"]
-    # Run again: nothing is fetched twice and nothing is paid for twice.
+    # Run again: nothing is fetched twice, and a page cut twice is not read a third time.
     api.long, n = False, len(fetched)
     said = weekly(con, api, fetch)
     assert said.startswith("0 new on the feeds, 0 fetched, 0 read, 0 finding(s)"), said
-    assert api.asked == ["read", "weigh"] and "https://example.org/study" not in fetched[n:]
+    assert api.asked == ["read", "read", "weigh"] and "https://example.org/study" not in fetched[n:]
+    w, k = intel.noted(con, "weekly_tries").rsplit(":", 1)      # the second reading was a run too
+    intel.note(con, "weekly_tries", f"{w}:{int(k) - 1}")
     # A run that fails at the last stage is carried on from there: the page
     # is not read again, and the finding it paid for is not lost.
     web[FEEDS[0]] = feed.replace("example.org/study", "example.org/second").replace(

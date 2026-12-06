@@ -36,6 +36,31 @@ def norm_name(name: str) -> str:
     return " ".join((name or "").lower().replace(".", "").replace("-", " ").split())
 
 
+# Which board a pick is graded from.
+#
+# History keeps one row per prop per book, refreshed on every build while the
+# book still posts the prop and frozen when it stops. Until 6 December 2026
+# the record took the best row among ALL of them. A book that pulled a prop on
+# Wednesday left Wednesday's price behind, and if that price was the best one
+# the record carried it, though nobody could get it by game day. Measured on
+# 4,517 graded picks that flattered the record by about half a point.
+#
+# last_board: only the rows that were on the last board the prop appeared on
+# before kickoff, and the best of those, in the order the site shows them.
+# best_of_week: the old rule, kept so the change can be undone by running
+# once with GRADE_POLICY=best_of_week. History is never written to here, so
+# either record can always be rebuilt from it.
+POLICY = os.getenv("GRADE_POLICY", "last_board")
+POOLS = {
+    "best_of_week": "prop_edges_history",
+    "last_board": """(
+    SELECT * FROM (
+        SELECT h.*, MAX(h.archived_at) OVER (
+                   PARTITION BY h.player_name, h.market_code, h.commence_time) AS last_seen
+        FROM prop_edges_history h) x
+    WHERE x.archived_at = x.last_seen)""",
+}
+
 GRADE_SQL = """
 INSERT INTO prop_edge_results (
     edge_id, player_id, player_name, game_date, market_code, line, projection,
@@ -50,7 +75,7 @@ INSERT INTO prop_edge_results (
     -- was worse: NULL on all 5,517 rows, both sources, so the flag for the one
     -- selection on this board with a verified out-of-sample edge could not be
     -- scored against results at all.
-    expected_value, ev_per_unit, best_bet,
+    expected_value, ev_per_unit, best_bet, grading_policy,
     -- Stamp the season, the way the backfill does.
     --
     -- This column was left NULL on live grades, so the first real picks of 2026
@@ -93,6 +118,7 @@ SELECT DISTINCT ON (g.player_id, g.game_date, e.market_code)
     e.expected_value,
     e.ev_per_unit,
     e.best_bet,
+    CAST(:policy AS text),
     EXTRACT(YEAR FROM g.game_date)::int
         - CASE WHEN EXTRACT(MONTH FROM g.game_date) < 3 THEN 1 ELSE 0 END
 -- History, not the live table.
@@ -103,7 +129,7 @@ SELECT DISTINCT ON (g.player_id, g.game_date, e.market_code)
 -- 24 published picks were wiped before their own box scores were ingested.
 -- prop_edges_history keeps every board, so a pick stays gradeable for as long
 -- as it takes the data to show up.
-FROM prop_edges_history e
+FROM __POOL__ e
 JOIN LATERAL (
     SELECT
         pgs.player_id,
@@ -187,6 +213,7 @@ ON CONFLICT (player_id, game_date, market_code) DO UPDATE SET
     expected_value  = EXCLUDED.expected_value,
     ev_per_unit     = EXCLUDED.ev_per_unit,
     best_bet        = EXCLUDED.best_bet,
+    grading_policy  = EXCLUDED.grading_policy,
     graded_at = NOW();
 """
 
@@ -256,7 +283,7 @@ INSERT INTO prop_edge_results (
     projection_median,
     recommended_side, win_prob, win_prob_raw, win_prob_model, edge_tier, actual, hit,
     home_team, away_team, bookmaker_title, price_american,
-    expected_value, ev_per_unit, best_bet,
+    expected_value, ev_per_unit, best_bet, grading_policy,
     season
 )
 SELECT DISTINCT ON (g.player_id, g.game_date, e.market_code)
@@ -287,9 +314,10 @@ SELECT DISTINCT ON (g.player_id, g.game_date, e.market_code)
     e.expected_value,
     e.ev_per_unit,
     e.best_bet,
+    CAST(:policy AS text),
     EXTRACT(YEAR FROM g.game_date)::int
         - CASE WHEN EXTRACT(MONTH FROM g.game_date) < 3 THEN 1 ELSE 0 END
-FROM prop_edges_history e
+FROM __POOL__ e
 JOIN LATERAL (
     SELECT sc.player_id, cal.game_date
     FROM players p
@@ -319,13 +347,95 @@ RETURNING player_name, game_date, market_code, recommended_side, line,
 """
 
 
+def sql(statement):
+    return text(statement.replace("__POOL__", POOLS[POLICY]))
+
+
+def prepare(conn):
+    """The column the policy is stamped in, and one copy of the record as it
+    stood before the policy changed. Both are made once and left alone after."""
+    conn.execute(text("ALTER TABLE prop_edge_results ADD COLUMN IF NOT EXISTS grading_policy TEXT"))
+    conn.execute(text("CREATE TABLE IF NOT EXISTS prop_edge_results_before_last_board AS "
+                      "SELECT * FROM prop_edge_results"))
+
+
+NEED = ("CASE WHEN price_american > 0 THEN 100.0 / (price_american + 100) "
+        "ELSE -price_american / (-price_american + 100.0) END")
+TIERS_SQL = f"""
+SELECT COALESCE(edge_tier, '-') AS tier, COUNT(*) AS n,
+       AVG(CASE WHEN hit THEN 1.0 ELSE 0.0 END) AS hit, AVG({NEED}) AS need
+FROM {{table}}
+WHERE source = 'live' AND hit IS NOT NULL AND price_american IS NOT NULL
+  AND season = (SELECT MAX(season) FROM prop_edge_results WHERE source = 'live')
+GROUP BY ROLLUP (edge_tier) ORDER BY GROUPING(edge_tier) DESC, n DESC
+"""
+CHANGED_SQL = """
+SELECT n.player_name, n.game_date, n.market_code,
+       o.recommended_side AS was_side, o.line AS was_line, o.price_american AS was_price,
+       o.edge_tier AS was_tier, o.hit AS was_hit,
+       n.recommended_side AS side, n.line, n.price_american AS price,
+       n.edge_tier AS tier, n.hit
+FROM prop_edge_results n
+JOIN record_before o USING (player_id, game_date, market_code)
+WHERE (o.recommended_side, o.line, o.price_american, o.edge_tier, o.hit)
+      IS DISTINCT FROM (n.recommended_side, n.line, n.price_american, n.edge_tier, n.hit)
+ORDER BY n.game_date, n.player_name, n.market_code
+"""
+
+
+def preview_policy(engine, every):
+    """What grading under POLICY would change, pick by pick, and what the
+    record would then read. Everything is rolled back."""
+    conn = engine.connect()
+    tx = conn.begin()
+    try:
+        prepare(conn)
+        conn.execute(text("CREATE TEMP TABLE record_before AS SELECT * FROM prop_edge_results"))
+        conn.execute(sql(GRADE_SQL), {"policy": POLICY})
+        was = conn.execute(text(TIERS_SQL.format(table="record_before"))).mappings().all()
+        now = {r["tier"] if r["tier"] != "-" or i else "every tier": r for i, r in enumerate(
+            conn.execute(text(TIERS_SQL.format(table="prop_edge_results"))).mappings().all())}
+        changed = conn.execute(text(CHANGED_SQL)).mappings().all()
+        added = conn.execute(text(
+            "SELECT COUNT(*) FROM prop_edge_results n WHERE NOT EXISTS (SELECT 1 FROM record_before o "
+            "WHERE (o.player_id, o.game_date, o.market_code) = "
+            "(n.player_id, n.game_date, n.market_code))")).scalar()
+    finally:
+        tx.rollback()
+        conn.close()
+    print(f"DRY RUN under {POLICY}. Nothing was written.")
+    print(f"{len(changed)} recorded pick(s) would change, {added} would be graded for the first time")
+    print(f"\n  {'this season, live':<22}{'picks':>7}{'hit':>8}{'needed':>9}{'':>4}"
+          f"{'picks':>7}{'hit':>8}{'needed':>9}")
+    print(f"  {'':<22}{'as it stands':>24}{'':>4}{'under ' + POLICY:>24}")
+    for i, r in enumerate(was):
+        name = r["tier"] if r["tier"] != "-" or i else "every tier"
+        a = now.get(name)
+        after = f"{a['n']:>7}{float(a['hit']):>8.1%}{float(a['need']):>9.1%}" if a else f"{'none':>24}"
+        print(f"  {name:<22}{r['n']:>7}{float(r['hit']):>8.1%}{float(r['need']):>9.1%}{'':>4}{after}")
+    flips = sum(1 for r in changed if r["was_hit"] is not None and r["hit"] is not None
+                and r["was_hit"] != r["hit"])
+    print(f"\n  of the changed picks: {sum(1 for r in changed if r['was_price'] != r['price'])} "
+          f"another price, {sum(1 for r in changed if r['was_line'] != r['line'])} another line, "
+          f"{sum(1 for r in changed if r['was_tier'] != r['tier'])} another tier, "
+          f"{sum(1 for r in changed if r['was_side'] != r['side'])} the other side, "
+          f"{flips} a win that becomes a loss or a loss a win")
+    shown = changed if every else changed[:25]
+    for r in shown:
+        print(f"  {r['game_date']}  {(r['player_name'] or '')[:22]:<23}{r['market_code']:<17}"
+              f"{r['was_side'] or '-':<6}{r['was_line']!s:>6}{r['was_price']!s:>6} {r['was_tier'] or '-':<7}"
+              f"-> {r['side'] or '-':<6}{r['line']!s:>6}{r['price']!s:>6} {r['tier'] or '-':<7}")
+    if len(changed) > len(shown):
+        print(f"  ... and {len(changed) - len(shown)} more: add --all to list every one")
+
+
 def grade_zeros(engine, keep):
     """Add the played-and-recorded-nothing picks. With keep False it shows
     what it would add and rolls back."""
     conn = engine.connect()
     tx = conn.begin()
     try:
-        rows = conn.execute(text(ZERO_SQL)).mappings().all()
+        rows = conn.execute(sql(ZERO_SQL), {"policy": POLICY}).mappings().all()
         if keep:
             tx.commit()
         else:
@@ -352,6 +462,11 @@ def grade_zeros(engine, keep):
 
 def main():
     engine = create_engine(DATABASE_URL, future=True)
+    if POLICY not in POOLS:
+        sys.exit(f"GRADE_POLICY must be one of {', '.join(POOLS)}")
+    if "--preview-policy" in sys.argv:
+        preview_policy(engine, every="--all" in sys.argv)
+        return
     if "--preview-zero" in sys.argv:
         grade_zeros(engine, keep=False)
         return
@@ -359,7 +474,8 @@ def main():
         n_edges = conn.execute(text("SELECT count(*) FROM prop_edges")).scalar()
         before = conn.execute(text(
             "SELECT count(*) FROM prop_edge_results WHERE source = 'live'")).scalar()
-        conn.execute(text(GRADE_SQL))
+        prepare(conn)
+        conn.execute(sql(GRADE_SQL), {"policy": POLICY})
         pending = conn.execute(text(PENDING_SQL)).rowcount
         if pending:
             print(f"filled in {pending} previously ungraded row(s)")
@@ -376,6 +492,7 @@ def main():
         # so a routine grade of a 46 row board reported "graded 7125/46 edges",
         # which is not a ratio of anything. Most of those rows are the
         # reconstructed backtest and were not graded by this run at all.
+        print(f"graded under {POLICY}")
         print(f"{live - before} newly graded, {live} live rows from a board of "
               f"{n_edges}, {total} in the record including the backtest")
 

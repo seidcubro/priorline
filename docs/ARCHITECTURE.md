@@ -62,6 +62,8 @@ on anything anyone saw.
 Join past edges to what actually happened and store it in `prop_edge_results`.
 That table is deliberately decoupled from `prop_edges` (no foreign key) because
 edges get rebuilt on every run and the track record has to survive it.
+A pick is graded from the last board it was on before kickoff, never from a
+price a book had already taken down (`GRADE_POLICY`, see docs/REMEDIATION.md).
 
 **7. API and frontend**
 

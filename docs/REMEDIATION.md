@@ -146,6 +146,32 @@ week's games and build a third time. The rows for those games must not move.
 | any_td | 17,502 | identical | 275 | identical |
 | pass_td | 1,907 | identical | 29 | identical |
 | recs | 15,595 | identical | 246 | identical |
+| rush_yds | 13,703 | identical | 210 | identical |
+| rush_td | 13,703 | identical | 210 | identical |
+| rec_td | 15,595 | identical | 246 | identical |
+| pass_att | 1,907 | identical | 29 | identical |
+| pass_completions | 1,907 | identical | 29 | identical |
+
+The last five rows were run on 6 December 2026. That is every market.
+
+**What these tests do not prove (P1, open).** They prove a row uses nothing
+dated after its game. They do not prove a row uses only what was known when
+a prediction was made. Three things in a row describe the row's own game and
+are stored once, as they finally stood (`jobs.py` lines 770 to 914):
+
+- the spread and total, which in the nflverse schedule are the closing ones;
+- the player's injury designation, which is the final report of the week;
+- the depth chart and the team's count of players out, likewise final.
+
+A model is trained on those. A board built on a Tuesday has an early line
+and no injury report at all. So the model is trained on better information
+than it is served for any board built before the final report, and nothing
+in the feature table can show it, because the table only ever held the final
+values. This is a gap between training and serving, not the result leaking
+into its own prediction. It is smallest for the last board before kickoff,
+which is the one the record now grades. Closing it needs the line and the
+report saved as they stood on each build, which only starts from the day it
+is built: there is no history to recover. Not fixed. Not measured.
 
 And the check on the check: rewriting the week BEFORE the last one, which
 those rows are built from, changed 27 of 29 of them across 56 features. So
@@ -228,9 +254,39 @@ than the last board's did in 9.9%.
 So it is a finding. Over every pick the record reads about half a point
 better than what was on the board at kickoff, and strong reads more than a
 point better. Elite goes the other way, on 36 picks that are elite in one
-and not the other, which is too few to read. Nothing was changed: grading
-the last board would rewrite about 690 stored rows and move the numbers on
-the site, so it waits for my say.
+and not the other, which is too few to read.
+
+**Changed on 6 December 2026: the record now grades the last board.**
+
+Reading the builder to make the change showed I had the cause half wrong.
+History does not keep every board. It keeps one row per prop per book,
+refreshed on each build while the book still posts the prop and frozen when
+it stops. So the stale row is a book that pulled the prop early in the week
+and left its price behind. The snapshot script above also told boards apart
+by when a row was first seen, not when it was last refreshed, so its numbers
+are close to the truth and not the truth. The dry run below is the real
+count.
+
+What the job does now (`GRADE_POLICY=last_board`, the default): of the rows
+for a prop, only those refreshed on the last board it appeared on before
+kickoff are eligible, and the best of those is taken in the order the site
+shows them. Every row it writes is stamped with the policy. The first run
+copies the record as it stood into `prop_edge_results_before_last_board`,
+once. `prop_edges_history` is never written to. Running once with
+`GRADE_POLICY=best_of_week` puts the old record back.
+
+    python grade_edges.py --preview-policy          # what would change; writes nothing
+    python grade_edges.py --preview-policy --all    # every changed pick
+
+| Test | Proven |
+|---|---|
+| Two books on one prop, one pulled four days early at a better price: the record takes the one still posted; the dry run leaves no table, column or row behind; twice is the same as once; the old rule gives the old row back; history is byte for byte the same throughout | Run against a real database (`tests/integration/test_grading_db.py`) |
+| The dry run and the first real run on the server | Not yet |
+
+Not done, and it should be said: the site still has one record. A separate
+record of only what was posted to Instagram, at the price in the post, does
+not exist yet. The posts are in the marketing record with their prices, so
+it can be built from what is already kept.
 
 ### The quarterback rushing rule
 
@@ -250,6 +306,44 @@ or Lamar Jackson, so concentration is a real question for this rule.
 
 Not measured, and said so in its output: the closing line. Prices are read
 when a pick is posted and not again at kickoff.
+
+### How good the picks are: the live season, 6 December 2026
+
+`lab/training/research_performance.py`, read-only, on the public record as
+it stood before the grading change: 4,834 graded live picks of 2026. Units
+are one a pick at the recorded price. Intervals resample whole weeks.
+
+| | Picks | Hit | Needed | Units | Return | Hit less needed, 95% |
+|---|---|---|---|---|---|---|
+| Elite | 490 | 53.3% | 55.8% | -20.3 | -4.1% | [-6.5, +1.2] |
+| Strong | 654 | 56.3% | 57.6% | -21.3 | -3.3% | [-4.8, +2.0] |
+| Medium | 485 | 49.9% | 55.2% | -48.7 | -10.0% | [-8.7, -0.4] |
+| Small | 3,205 | 51.0% | 53.2% | -125.5 | -3.9% | [-3.6, -0.9] |
+| Every pick | 4,834 | 51.8% | 54.3% | -215.8 | -4.5% | [-4.0, -1.0] |
+| Overs | 1,563 | 49.9% | 55.3% | -155.9 | -10.0% | [-8.5, -2.6] |
+| Unders | 3,271 | 52.7% | 53.8% | -59.9 | -1.8% | [-3.4, +0.8] |
+
+What it says, plainly:
+
+- No tier and no market beat its prices. The best are catches (-1.4) and
+  touchdown passes (-1.5), both with intervals that hold zero. Elite
+  touchdown passes are +1.2 on 59 picks, which is too few to call anything.
+- The chance I quote is no better than the chance the price already implies:
+  Brier 0.2483 against 0.2483, skill -0.01%. Both beat a coin.
+- A quoted chance runs high. Picks quoted above 65% came true 62.2% of the
+  time, and above 60% they came true 58.7%.
+- The tiers do not order. Elite out-hit strong in 5 weeks of 13.
+- The loss is on the over side, as every earlier look said.
+- No row leans on one player: the most-picked player is 1% of a tier.
+
+Credible: nothing yet. Inconclusive: catches, touchdown passes, unders.
+Under its price with an interval clear of zero: overs, medium, small,
+receiving yards, completions. This table differs from the site's elite line
+(404 picks) because the site shows today's rules applied back and this is
+what was recorded at the time; both are labelled as what they are.
+
+Not measured, because the record does not hold it: results by hours before
+kickoff, by model version, and against the closing price.
 
 ### Not yet looked at
 
@@ -350,9 +444,16 @@ and every finding from one says so.
 That run also showed a fault. Seven of the eight page replies stopped at
 their 900 token limit, so most pages gave nothing. The limit is now 2,500
 (a week's ceiling is still about two cents) and `calls` prints how long each
-reply was. Those seven pages are marked read and are not read again; their
-replies are kept whole. Whether 2,500 is enough is not known until the next
-run.
+reply was. Whether 2,500 is enough is not known until the next run, and why
+a two-finding reply ran past 900 is not known either: the `chars` column on
+the next run answers it.
+
+A cut reply is no longer a reading. The page is marked `cut`, nothing is
+taken from that reply, and it is read once more on the next run without
+being fetched again. A page cut twice keeps what could be read of the second
+reply and is never read a third time, so the most a bad page can cost is two
+ceilings. The seven pages cut on 6 December are picked up by the same rule.
+Tested in the self-test; not yet seen on the server.
 
 ### What the replay showed
 

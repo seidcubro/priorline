@@ -440,5 +440,28 @@ video: structure, hook, words a minute, scenes, frames a second, caption style,
 transitions, voice settings, outro length, and a check of the sound (peak,
 clipping, longest quiet stretch, range). Nothing reads those yet.
 
+### How it opens
+
+The voice is ElevenLabs' `eleven_v3` at its loosest setting, with a direction for
+each beat (`DIRECT`), and my beat starts at its drop (`music_start` in
+`marketing/.cache/produce.json`). I settled on both on 6 December; do not change
+them without asking me.
+
+`hooks()` writes every way the story could open, seven so far, each a different
+idea of why somebody would stay (something does not add up, see these first, on
+paper, the model disagrees, the matchup alone, the count first, right player
+wrong price). Each carries its own first picture: his face and name from the
+first frame, a plate, and a second plate that lands on a word of the hook. One is
+dropped if the numbers do not support it, if it opens on filler, or if it takes
+over nine seconds to say. `pick_hook()` takes the best rated and marks one down a
+point and a half for each of the last three reels that opened the same way.
+`--hook "on paper"` forces one.
+
+The ratings are mine, given before anything was posted. They are a judgment and
+not a measure. The hook's kind is stored as the asset's `hook` arm, its wording as
+the asset's `hook`, and every candidate with its score in `variants`, so the
+record can say which kinds held people once reels are posted. Nothing feeds that
+back into the ratings yet, and with no posted reel there is nothing to feed.
+
 What it copies from the Elite Picks advertisement is a guess about what holds
 attention, not a finding. One video exists. Nothing has been posted or measured.

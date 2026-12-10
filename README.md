@@ -302,6 +302,6 @@ Start with [docs/MODEL.md](docs/MODEL.md) for the method,
 **Seid Cubro**
 
 <a href="https://www.linkedin.com/in/seid-cubro"><img src="https://img.shields.io/badge/LinkedIn-seid--cubro-0f1a17?style=flat-square&logo=linkedin&logoColor=cda64e" alt="LinkedIn"></a>
-<a href="https://seidcubro.vercel.app"><img src="https://img.shields.io/badge/Portfolio-seidcubro.vercel.app-0f1a17?style=flat-square&logo=vercel&logoColor=cda64e" alt="Portfolio"></a>
+<a href="https://seidcubro.com"><img src="https://img.shields.io/badge/Portfolio-seidcubro.vercel.app-0f1a17?style=flat-square&logo=vercel&logoColor=cda64e" alt="Portfolio"></a>
 
 <sub>21+. Projections, not betting advice. Gambling problem? Call 1-800-GAMBLER.</sub>

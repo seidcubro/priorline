@@ -440,6 +440,27 @@ video: structure, hook, words a minute, scenes, frames a second, caption style,
 transitions, voice settings, outro length, and a check of the sound (peak,
 clipping, longest quiet stretch, range). Nothing reads those yet.
 
+### What a video says and what it leaves to the site
+
+Decided 9 December 2026. A video is there to bring people to the site, and the
+site and the research are where the record is judged. So a video says the pick,
+the case for it, our number, the line, and for a graded pick what happened. It
+does not say the price, what the price needs, expected value, the tier, or how
+earlier picks on that player went. Prices move after a video is made, which is
+one more reason to leave them out. `--price` and `--honest` put those lines back
+for a video that is meant to teach them.
+
+What this does not change: nothing false, no guarantee, no single result offered
+as the record, and any hit rate that is quoted still comes with its count and
+what the prices needed. The price, book, tier, chance and the time they were read
+are stored with every video in `facts`, so the research loses nothing.
+
+A graded pick (`--called rec_yds:1325`) and a pick in any market straight off the
+board are both told now. The opening is whichever the numbers hold: his last
+games running against the pick, the matchup running against it, how seldom he
+has done it, or, for a graded pick, what he had been doing before we went the
+other way.
+
 ### How it opens
 
 The voice is ElevenLabs' `eleven_v3` at its loosest setting, with a direction for

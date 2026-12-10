@@ -88,8 +88,9 @@ def spoken(x):
         return two(whole)
     if part == 0.5:
         return (two(whole) + " and a half") if whole else "a half"
-    if x < 10 and round(x * 2) % 2:            # 2.7 is nearer two and a half than three
-        return f"about {two(int(x))} and a half"
+    if x < 10:                                 # 2.7 is said as it is shown
+        t = round(x * 10)
+        return f"{two(t // 10)} point {ONES[t % 10]}" if t % 10 else two(t // 10)
     return f"about {two(round(x))}"
 
 
@@ -313,7 +314,7 @@ def story_called(p):
         else:
             parts.append(("honest", f"That same call on him is now {two(b[0] + p['hit'])} for "
                                     f"{two(b[1] + 1)} this season.", f))
-    return parts + [("end", "Every pick goes up before kickoff. PriorLine. Our prior, their line.", f)]
+    return parts + [("end", "The next ones are up now, at PriorLine.", f)]
 
 
 def story(p, recent=(), want=None):
@@ -768,7 +769,7 @@ def captions(d, t, lines, accent):
         end = lines[n + 1][0][0] - 0.03 if n + 1 < len(lines) else ws[-1][0] + ws[-1][1] + 0.25
         if not start <= t < end:
             continue
-        size = 104
+        size = 128
         words = [w.upper().strip(":") for _, _, w in ws]
         ft = font(HEAVY, size)
         gap = ft.getlength(" ") * 2.2
@@ -1061,7 +1062,10 @@ def render(path, p, draft=False, fps=60, own=None, want=None):
             "evidence": [k for k, _, _ in parts[1:-1]],
             "against": 2, "voice": VOICE_ID, "music": own is not None, "variants": made,
             "arms": {"hook": hook["kind"]},
-            "facts": {"line": p.get("line"), "prior": p.get("prior"), "chance": p.get("chance")}})
+            # Never said in the video, always kept: what the pick was priced at and when that was read.
+            "facts": {"line": p.get("line"), "prior": p.get("prior"), "chance": p.get("chance"),
+                      "price": p.get("price"), "book": p.get("book"), "tier": p.get("tier"),
+                      "read_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")}})
     return made
 
 
@@ -1088,7 +1092,7 @@ def graded(name, market, pid, since=None):
 
 
 def selftest():
-    assert spoken(2.5) == "two and a half" and spoken(2.0) == "two" and spoken(3.8) == "about four"
+    assert spoken(2.5) == "two and a half" and spoken(2.0) == "two" and spoken(3.8) == "three point eight" and spoken(91.47) == "about ninety-one"
     assert price_said(-220) == "minus two twenty" and price_said(150) == "plus one fifty"
     assert abs(needed(-220) - 0.6875) < 1e-9 and abs(needed(150) - 0.4) < 1e-9
     # A second and a half of nothing between two words comes down to a third of one.

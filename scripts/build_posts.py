@@ -788,8 +788,8 @@ def art_pick(path, p):
     y += 44
     art.mid(c, y, UNIT[p["market_code"]].upper(), bb.CAPS, 25, white, track=0.32)
     y += 46
-    art.mid(c, y, f"{p['tier'].upper()}      OUR NUMBER {p['prior']:.1f}      "
-            f"THEIR LINE {num(p['line'])}      PRICE {price(p['price'])}",
+    # No price: it moves after the slide is made, and the site has it.
+    art.mid(c, y, f"OUR NUMBER {p['prior']:.1f}      THEIR LINE {num(p['line'])}",
             bb.CAPS, 17, dim, track=0.14)
     y += 30
     if cards:
@@ -1103,7 +1103,58 @@ def deep_captions(out, lead, picks, r, tag):
         "INSTAGRAM", "---------", ig, ""]), encoding="utf-8")
 
 
+SITE_X = "priorline.io/?utm_source=x"
+
+
 def pregame_captions(out, lead, picks, r, tag):
+    """The words for a card of picks, a file for each place they go:
+    instagram-caption.txt, x-caption.txt, and x-thread.txt, which is the same
+    card as a run of posts, one a pick. They say the picks and the reason for
+    each. No price and no record: prices move, and the record is on the site."""
+    n = len(picks)
+    teams = dict.fromkeys(t.replace(" ", "") for q in picks for t in q["game"].split(" at "))
+    tags = list(dict.fromkeys([t for t in (tag,) if t] + ["#NFL", "#NFLProps", "#PlayerProps"]
+                              + ["#" + t for t in list(teams)[:4]]
+                              + ["#" + re.sub(r"[^A-Za-z]", "", picks[0]["player_name"])]))
+    head = f"{lead} {COUNT[n]} pick{'s' if n > 1 else ''} from PriorLine's model."
+    def why(q):
+        """Only what argues for the pick: his count when it is six in ten or
+        better, the defence when it leans the same way."""
+        on = sum(1 for v in q["form"] if on_side(q, v))
+        last = (q.get("says") or [""])[-1]
+        leans = ("most in" in last) == (q["side"] == "over") and ("most in" in last or "fewest in" in last)
+        return " ".join(x for x in (said(q) + "." if q["form"] and on * 10 >= 6 * len(q["form"]) else "",
+                                    last if leans else "") if x)
+    ig = "\n".join([head, ""]
+                   + [f"{q['player_name'].upper()}: {call(q).lower()} {UNIT[q['market_code']]}. {why(q)}"
+                      for q in picks]
+                   + ["", "Swipe for the numbers behind each one. Every pick is graded in public, win or lose.",
+                      "", "The full board is free at priorline.io (link in bio). No card.", "", LEGAL, "",
+                      " ".join(tags)])
+    rows = [f"{q['player_name']} {call(q).lower()} {TIGHT[q['market_code']]}" for q in picks]
+    keep = tags[:4]
+    while True:
+        x = "\n".join([head, "", *rows, "", f"Free: {SITE_X}", "21+"] + ([" ".join(keep)] if keep else []))
+        if len(x) <= 280 or not keep:
+            break
+        keep.pop()
+    if len(x) > 280:
+        x = "\n".join([head, "", f"Led by {rows[0]}. All of them are on the card.", "", f"Free: {SITE_X}", "21+"])
+    thread = [x] + [
+        "\n".join(t for t in (f"{q['player_name']}: {call(q).lower()} {UNIT[q['market_code']]}.",
+                              why(q), f"Our model: {q['prior']:.1f}. The line: {num(q['line'])}.") if t)[:280]
+        for q in picks] + [f"Every pick is graded in public, win or lose. The full board is free: {SITE_X}\n\n{LEGAL}"]
+    (out / "instagram-caption.txt").write_text(ig + "\n", encoding="utf-8")
+    (out / "x-caption.txt").write_text(x + "\n", encoding="utf-8")
+    (out / "x-thread.txt").write_text(
+        "Post the first with x-card.png, then each of the rest as a reply to the one before.\n\n"
+        + "\n\n".join(f"--- {i} of {len(thread)} ---\n{t}" for i, t in enumerate(thread, 1)) + "\n",
+        encoding="utf-8")
+    if (out / "caption.txt").exists():
+        (out / "caption.txt").unlink()
+
+
+def old_pregame_captions(out, lead, picks, r, tag):
     if picks[0].get("says"):
         return deep_captions(out, lead, picks, r, tag)
     if len(against(picks[0])) >= 3:

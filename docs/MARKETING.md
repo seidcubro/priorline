@@ -501,6 +501,25 @@ Not built: X posts of their own kind (threads, graphics made for X), reading X's
 numbers, a plan made the night before for the next day, and a queued job seen
 through the new renderer from the server to a published post.
 
+### The night before
+
+`scripts/marketing_nightly.py` runs on my machine at nine every night, from the
+scheduled task "PriorLine nightly posts", and makes the next day's posts so
+they are in Drive by midnight:
+
+1. a card of up to five picks from that day's games: the slides, `x-card.png`,
+   `instagram-caption.txt`, `x-caption.txt`, and `x-thread.txt`, which is the
+   card as a run of X posts, one a pick
+2. a story video for each of the two best-known picks on the card
+3. a story video of one posted pick that has come in and has no video yet
+
+`--day 2026-12-10` makes a given day, `--dry` says what it would make. A day
+with no games gets only the third. It needs my machine on at nine; what it did
+is in `marketing/.cache/nightly.log`. The hourly queue still runs beside it and
+may make a video of the same pick the next day.
+
+The slides and their captions carry no price from 10 December.
+
 ### How it opens
 
 The voice is ElevenLabs' `eleven_v3` at its loosest setting, with a direction for

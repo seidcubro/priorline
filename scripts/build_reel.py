@@ -40,6 +40,7 @@ import numpy as np
 from PIL import Image, ImageChops, ImageDraw, ImageEnhance, ImageFilter
 
 import build_brand as bb
+import build_posts as bp
 import build_video as bv
 import marketing_intel as intel
 import post_art as art
@@ -60,7 +61,8 @@ VOICE_MODEL = "eleven_v3"
 VOICE = {"stability": 0.0}
 # How a beat is to be said. The model acts on these and does not say them.
 DIRECT = {"hook": "[excited]", "matchup": "[excited]", "turn": "[skeptical]", "why": "[matter-of-fact]",
-          "call": "[excited]", "catch": "[serious]", "lesson": "[confident]", "end": "[confident]"}
+          "call": "[excited]", "catch": "[serious]", "lesson": "[confident]", "end": "[confident]",
+          "result": "[excited]", "honest": "[serious]"}
 NOTICE = "21+. Projections, not betting advice. Gambling problem? Call 1-800-GAMBLER."
 ONES = ("zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen "
         "fifteen sixteen seventeen eighteen nineteen").split()
@@ -74,6 +76,8 @@ TIMES = {0: "never", 1: "once", 2: "twice"}
 
 def two(n):
     n = int(n)
+    if n >= 100:
+        return (("a" if n < 200 else ONES[n // 100]) + " hundred" + (" " + two(n % 100) if n % 100 else ""))
     return ONES[n] if n < 20 else TENS[n // 10] + ("-" + ONES[n % 10] if n % 10 else "")
 
 
@@ -84,6 +88,8 @@ def spoken(x):
         return two(whole)
     if part == 0.5:
         return (two(whole) + " and a half") if whole else "a half"
+    if x < 10 and round(x * 2) % 2:            # 2.7 is nearer two and a half than three
+        return f"about {two(int(x))} and a half"
     return f"about {two(round(x))}"
 
 
@@ -168,7 +174,161 @@ def pick_hook(cands, recent=(), want=None):
     return max(live, key=lambda c: c["score"])
 
 
+GROUPS = {"RBS": "running backs", "WRS": "wide receivers", "TES": "tight ends", "QBS": "quarterbacks"}
+
+
+def nth(n):
+    return f"{n}{'TH' if n % 10 > 3 or n % 10 == 0 or 10 < n < 14 else ('ST', 'ND', 'RD')[n % 10 - 1]}"
+
+
+def times(n):
+    return TIMES.get(n, f"{two(n)} times")
+
+
+def pct(x):
+    return two(round(100 * x))
+
+
+def base(p):
+    """What every story knows about a pick."""
+    noun = bv.SAY_UNIT[p["market_code"]]
+    under = p["side"] == "under"
+    f = {"need": needed(p["price"]), "games": len(p["form"]), "noun": noun,
+         "day": dt.datetime.fromisoformat(p["kickoff"]).strftime("%A"),
+         # A game that went against the pick, and the word for doing it.
+         "beat": [(v > p["line"]) if under else (v < p["line"]) for v in p["form"]],
+         "did_it": "cleared" if under else "missed", "way": "over" if under else "under"}
+    f["did"] = sum(f["beat"])
+    return f
+
+
+def matchup(p, f):
+    """The third tile, if it ranks the defence: who, how many, where they stand."""
+    t = (p.get("tiles") or [None, None, None])[2]
+    m = t and re.search(r"(?:TO (\w+)\. )?(\d+)(?:ST|ND|RD|TH) (MOST|FEWEST)", t[2])
+    who = t and re.search(r"^(.*?) THE (\w+) ALLOW", t[1])
+    if not m or not who:
+        return None
+    most = m.group(3) == "MOST"
+    group = GROUPS.get(m.group(1) or "")
+    things = who.group(1).lower().replace("td passes", "touchdown passes")
+    f.update(rank=int(m.group(2)), them=who.group(2).title(), allow=float(t[0]), most=most,
+             allow_label=f"{who.group(1)} A GAME" + (f" TO {m.group(1)}" if group else ""),
+             allow_cue=things.split()[-1])
+    f["matchup_agrees"] = most == (p["side"] == "over")
+    f["matchup_said"] = (f"the {f['them']} give up the {ORDINAL[f['rank']]} {'most' if most else 'fewest'} "
+                         f"{things}{' to ' + group if group else ''} in football")
+    return f
+
+
+def price_beats(p, f):
+    """What the price asks, said beside what we make it, and what that teaches."""
+    short = p["chance"] < f["need"]
+    f["catch_cue"] = "chance"
+    out = [("catch", (f"The catch? We give the {p['side']} a {pct(p['chance'])} percent chance, and at "
+                      f"{price_said(p['price'])} the price needs {pct(f['need'])}." if short else
+                      f"At {price_said(p['price'])} the price needs {pct(f['need'])} percent, and we give "
+                      f"the {p['side']} a {pct(p['chance'])} percent chance."), f)]
+    if short:
+        out.append(("lesson", "That's the difference between a prediction and value.", f))
+    return out
+
+
+def story_count(p):
+    """Any market, before the game. The opening is whichever of these the
+    numbers hold, strongest first: his last games running against the pick,
+    the matchup running against it, or simply how seldom he has done it."""
+    f = base(p)
+    name, line, noun, side = p["player_name"], spoken(p["line"]), f["noun"], p["side"]
+    run = next((i for i, b in enumerate(f["beat"]) if not b), len(f["beat"]))   # newest first
+    has = matchup(p, f)
+    if 2 <= run < f["games"]:
+        rest = f["beat"][run:]
+        f.update(story="his last games against the pick", turn_cue=f["did_it"],
+                 turn_label=f"{sum(rest)} OF {len(rest)}", turn_land=times(sum(rest)).split()[-1])
+        f["hook"] = {"kind": "recent run against", "cue": "why",
+                     "text": f"{name} has gone {f['way']} {line} {noun} in {two(run)} straight games. "
+                             f"So why are we on the {side} {f['day']} night?",
+                     "plate": f"{run} STRAIGHT {f['way'].upper()}S", "tease": f"SO WHY THE {side.upper()}?"}
+        turn = (f"Because before that, he'd {f['did_it']} that number just {times(sum(rest))} in "
+                f"{two(len(rest))} games.")
+    else:
+        f.update(turn_cue=f["did_it"], turn_label=f"{f['did']} OF {f['games']}",
+                 turn_land=times(f["did"]).split()[-1])
+        turn = (f"He's {f['did_it']} {line} {noun} just {times(f['did'])} in his last "
+                f"{two(f['games'])} games.")
+        if has and not f["matchup_agrees"]:
+            f["story"] = "the matchup against the count"
+            f["hook"] = {"kind": "sounds like", "cue": "look",
+                         "text": f"{name} against the {f['them']} sounds like a big night, right? Well, look at this.",
+                         "plate": f"{nth(f['rank'])} {'MOST' if f['most'] else 'FEWEST'} ALLOWED",
+                         "tease": "LOOK AT THIS"}
+        else:
+            f["story"] = "how seldom he has done it"
+            f["hook"] = {"kind": "the count first", "cue": "games",
+                         "text": f"{times(f['did']).capitalize()} in his last {two(f['games'])} games. That's how "
+                                 f"often {name} has {f['did_it']} {line} {noun}.",
+                         "plate": f"{f['did']} OF {f['games']}", "tease": f"{f['way'].upper()} {p['line']:g}"}
+    parts = [("hook", f["hook"]["text"], f), ("turn", turn, f)]
+    if has:
+        parts.append(("matchup", ("And " if f["matchup_agrees"] else "That's even though ")
+                      + f["matchup_said"] + ".", f))
+    parts.append(("call", f"So our model projects {spoken(p['prior'])} against a line of {line}, which "
+                          f"puts us on the {side}.", f))
+    return parts + price_beats(p, f) + [("end", "PriorLine. Our prior, their line.", f)]
+
+
+def story_called(p):
+    """A pick that has been graded, told with what it was up against and how
+    the same call on him had gone before. The hit is not dressed up."""
+    f = base(p)
+    name, line, noun, side = p["player_name"], spoken(p["line"]), f["noun"], p["side"]
+    f["story"] = "a call that came in" if p["hit"] else "a call that missed"
+    if f["did"] * 2 > f["games"]:
+        hook = {"kind": "against his run", "cue": side,
+                "text": f"{name} had gone {f['way']} this number in {two(f['did'])} of his last "
+                        f"{two(f['games'])} games. We took the {side} anyway.",
+                "plate": f"{f['way'].upper()} {p['line']:g} IN {f['did']} OF {f['games']}",
+                "tease": f"WE TOOK THE {side.upper()}"}
+    else:
+        hook = {"kind": "here is how it went", "cue": "went",
+                "text": f"We had {name} {side} {line} {noun} on {f['day']}. Here's how it went.",
+                "plate": f"{side.upper()} {p['line']:g}", "tease": "HOW IT WENT"}
+    f["hook"] = hook
+    f["num_cue"] = "model"
+    f["result_cue"] = spoken(p["actual"]).split()[-1]
+    parts = [("hook", hook["text"], f),
+             ("call", f"The line was {line} {noun}. Our model said {spoken(p['prior'])}, so we went {side}.", f),
+             ("result", f"He finished with {spoken(p['actual'])}."
+              + "".join(f" {spoken(o['actual']).capitalize()} {bv.SAY_UNIT[o['market_code']]}, against a line of "
+                        f"{spoken(o['line'])}, and we had that {o['side']} too." for o in p.get("also", [])[:1]), f)]
+    b = p.get("before")                       # (came in, made): the same call on him earlier this season
+    if b and b[1] >= 3:
+        low = "that was our lowest confidence tier, and " if p.get("tier") == "small" else ""
+        if b[0] * 2 < b[1]:
+            parts.append(("honest", f"Full honesty, though: {low}before {f['day']}, that same call on him was "
+                                    f"{two(b[0])} for {two(b[1])} this season.", f))
+        else:
+            parts.append(("honest", f"That same call on him is now {two(b[0] + p['hit'])} for "
+                                    f"{two(b[1] + 1)} this season.", f))
+    return parts + [("end", "We post the misses too. PriorLine. Our prior, their line.", f)]
+
+
 def story(p, recent=(), want=None):
+    """Which story a pick holds. A graded pick is told as what happened. A
+    touchdown-pass pick whose matchup argues against it keeps the story
+    written for it. Anything else is told from its own count."""
+    if p.get("actual") is not None:
+        return story_called(p)
+    try:
+        if p["market_code"] == "pass_td":
+            return story_matchup(p, recent, want)
+    except SystemExit:
+        pass
+    return story_count(p)
+
+
+def story_matchup(p, recent=(), want=None):
     """The beats: what is said, and the facts each picture needs.
 
     The matchup says one thing, loudly, and the hook only says that something
@@ -187,7 +347,7 @@ def story(p, recent=(), want=None):
     often = TIMES.get(did, f"{two(did)} times")
     f = {"rank": rank, "them": them, "allow": allow, "avg": avg, "zone": zone, "ask": ask,
          "did": did, "need": needed(p["price"]), "games": len(p["form"]),
-         "day": dt.datetime.fromisoformat(p["kickoff"]).strftime("%A")}
+         "day": dt.datetime.fromisoformat(p["kickoff"]).strftime("%A"), "story": "matchup against the count"}
     f["hooks"] = hooks(p, f)
     f["hook"] = pick_hook(f["hooks"], recent, want)
     last = p["player_name"].split()[-1]
@@ -358,6 +518,13 @@ def glyph(words, size, fill=PAPER, face=SERIF, glow=None):
     return _MADE[key]
 
 
+def fitted(words, size, room=W - 70, **kw):
+    """A plate no wider than the frame: a long name is set smaller, not cut off."""
+    while size > 56 and label(words, size, **kw).width > room:
+        size -= 6
+    return label(words, size, **kw)
+
+
 def put(frame, sprite, cx, cy, scale=1.0, alpha=1.0):
     if alpha <= 0.01 or scale <= 0.01:
         return
@@ -431,10 +598,10 @@ def scene_hook(fr, d, u, p, f, on, c):
     if c["big"] is not None:
         k = back(clamp(u / 0.22), 1.4)
         put(fr, c["big"], W / 2, 880 + 5 * math.sin(u * 2.6), 0.3 + 0.7 * k * (1 + 0.012 * c["beat"]), clamp(u * 9))
-    slam(fr, label(p["player_name"].upper(), 138), W / 2, 300, u, 0.0, 0.16)
-    slam(fr, label(h["plate"], 92, fill=c["accent"], tilt=2.5), W / 2, 470, u, 0.3)
+    slam(fr, fitted(p["player_name"].upper(), 138), W / 2, 300, u, 0.0, 0.16)
+    slam(fr, fitted(h["plate"], 92, fill=c["accent"], tilt=2.5), W / 2, 470, u, 0.3)
     t0 = on(h["cue"])
-    slam(fr, label(h["tease"], 88, fill=GOLD, tilt=-2.5), W / 2, 1180, u, t0)
+    slam(fr, fitted(h["tease"], 88, fill=GOLD, tilt=-2.5), W / 2, 1180, u, t0)
     if u >= t0 + 0.15:
         slam(fr, glyph("?", 330, fill=GOLD, face=HEAVY, glow=GOLD), 880, 960, u, t0 + 0.15)
 
@@ -442,7 +609,8 @@ def scene_hook(fr, d, u, p, f, on, c):
 def scene_matchup(fr, d, u, p, f, on, c):
     rise(fr, label(f"THE {f['them'].upper()}", 132), W / 2, 330, u, 0.0)
     counter(d, W / 2, 640, f["allow"], u, on("give"), 400, c["accent"])
-    rise(fr, label("TD PASSES A GAME", 84, fill=NIGHT, ink=PAPER, tilt=2.5), W / 2, 890, u, on("touchdowns"))
+    rise(fr, label(f.get("allow_label", "TD PASSES A GAME"), 84 if len(f.get("allow_label", "")) < 20 else 64,
+               fill=NIGHT, ink=PAPER, tilt=2.5), W / 2, 890, u, on(f.get("allow_cue", "touchdowns")))
     # A ladder of all 32, most to fewest, and where they stand on it.
     t0 = on(ORDINAL[f["rank"]])
     for i in range(32):
@@ -450,14 +618,14 @@ def scene_matchup(fr, d, u, p, f, on, c):
         if k <= 0:
             continue
         x = 86 + i * 28.6
-        mine = i == f["rank"] - 1
+        mine = i == (f["rank"] - 1 if f.get("most", True) else 32 - f["rank"])
         tall = (150 if mine else 62) * out_cubic(k)
         d.rounded_rectangle([x, 1190 - tall, x + 20, 1190], 6,
                             fill=(c["accent"] if mine and u >= t0 else (150, 160, 172)) + (255 if mine else 120,))
     if u >= t0 - 0.35:
         d.text((86, 1232), "MOST", font=font(WIDE, 30), fill=PAPER + (220,), anchor="lm")
         d.text((W - 86, 1232), "FEWEST", font=font(WIDE, 30), fill=PAPER + (220,), anchor="rm")
-    slam(fr, label(f"{f['rank']}{'TH' if f['rank'] > 3 else ('ST', 'ND', 'RD')[f['rank'] - 1]} MOST IN FOOTBALL",
+    slam(fr, label(f"{nth(f['rank'])} {'MOST' if f.get('most', True) else 'FEWEST'} IN FOOTBALL",
                    96, fill=c["accent"]), W / 2, 1010, u, t0)
 
 
@@ -471,12 +639,12 @@ def scene_lesson(fr, d, u, p, f, on, c):
 
 
 def scene_turn(fr, d, u, p, f, on, c):
-    slam(fr, glyph("LOOK CLOSER.", 150, face=HEAVY, glow=c["accent"]), W / 2, 330, u, 0.0)
-    form, line = p["form"], p["line"]
+    slam(fr, glyph(f.get("turn_head", "LOOK CLOSER."), 150, face=HEAVY, glow=c["accent"]), W / 2, 330, u, 0.0)
+    form, line = p["form"][::-1], p["line"]       # oldest on the left, his last game on the right
     top = max(max(form), line) + 0.6
     x0, wide, base, tall = 110, 860, 1120, 520
     step = wide / len(form)
-    t0 = on("thrown") - 0.25
+    t0 = on(f.get("turn_cue", "thrown")) - 0.25
     for i, v in enumerate(form):
         k = out_cubic((u - t0 - i * 0.07) / 0.2)
         if k <= 0:
@@ -496,8 +664,8 @@ def scene_turn(fr, d, u, p, f, on, c):
         d.text((x0 + wide + 12, ly), f"{line:g}", font=font(WIDE, 46), fill=GOLD + (255,), anchor="lm")
     d.text((W / 2, base + 44), "HIS LAST TEN GAMES", font=font(WIDE, 34), fill=PAPER + (230,), anchor="mm") \
         if u > t0 else None
-    slam(fr, label(f"{f['did']} OF {len(form)}", 170, fill=GOLD, tilt=-3.5), W / 2, 1270, u,
-         on(TIMES.get(f["did"], "times"), last=True))
+    slam(fr, label(f.get("turn_label", f"{f['did']} OF {len(form)}"), 170, fill=GOLD, tilt=-3.5), W / 2, 1270, u,
+         on(f.get("turn_land", TIMES.get(f["did"], "times")), last=True))
 
 
 def scene_why(fr, d, u, p, f, on, c):
@@ -521,23 +689,24 @@ def scene_why(fr, d, u, p, f, on, c):
 
 
 def scene_call(fr, d, u, p, f, on, c):
-    a, b = on("projects"), on("line")
+    a, b = on(f.get("num_cue", "projects")), on("line")
     t0 = on(p["side"])
     if c["big"] is not None:
         put(fr, c["big"], W / 2, 860 + 5 * math.sin(u * 2.6), 0.66, clamp(u * 4) * 0.95)
     rise(fr, label("OUR NUMBER", 70, fill=GOLD), 285, 262, u, a - 0.15)
-    counter(d, 285, 430, p["prior"], u, a, 236, GOLD)
+    big = 236 if max(p["prior"], p["line"]) < 10 else 176 if max(p["prior"], p["line"]) < 100 else 132
+    counter(d, 285, 430, p["prior"], u, a, big, GOLD)
     rise(fr, label("THEIR LINE", 70, fill=NIGHT, ink=PAPER), 795, 262, u, b - 0.15)
-    counter(d, 795, 430, p["line"], u, b, 236, PAPER)
+    counter(d, 795, 430, p["line"], u, b, big, PAPER)
     slam(fr, label(f"{p['side'].upper()} {p['line']:g}", 236, fill=c["accent"]), W / 2, 1110, u, t0, 0.2)
     rise(fr, label(bv.SAY_UNIT[p["market_code"]].upper(), 84, tilt=2.5), W / 2, 1300, u, t0 + 0.25)
 
 
 def scene_catch(fr, d, u, p, f, on, c):
-    slam(fr, glyph(f"{p['price']:+d}", 380, fill=GOLD, glow=GOLD), W / 2, 420, u, on("minus") - 0.05)
+    slam(fr, glyph(f"{p['price']:+d}", 380, fill=GOLD, glow=GOLD), W / 2, 420, u, on("minus" if p["price"] < 0 else "plus") - 0.05)
     rise(fr, label("THE PRICE", 84), W / 2, 700, u, 0.0)
     # What the price asks for, and what we give it. Both, side by side.
-    t0 = on("probability") - 0.4
+    t0 = on(f.get("catch_cue", "probability")) - 0.4
     if u >= t0:
         k = out_cubic((u - t0) / 0.5)
         x0, wide, y = 110, 860, 960
@@ -560,7 +729,32 @@ def scene_end(fr, d, u, p, f, on, c):
     rise(fr, label("FREE. NO CARD.", 70, fill=GOLD), W / 2, 1290, u, 0.4)
 
 
-SCENES = {"hook": scene_hook, "matchup": scene_matchup, "turn": scene_turn, "why": scene_why,
+def scene_result(fr, d, u, p, f, on, c):
+    t0 = on(f["result_cue"])
+    rise(fr, label("HE FINISHED WITH", 92), W / 2, 300, u, 0.0)
+    counter(d, W / 2, 600, p["actual"], u, t0 - 0.3, 470, GOLD, places=0, length=0.4)
+    rise(fr, label(f"{f['noun'].upper()}. THE LINE WAS {p['line']:g}", 62, fill=NIGHT, ink=PAPER, tilt=2.5),
+         W / 2, 880, u, t0 + 0.1)
+    slam(fr, label(f"{p['side'].upper()} {p['line']:g}  {'HIT' if p['hit'] else 'MISSED'}", 120,
+                   fill=c["accent"] if p["hit"] else PAPER, tilt=-3.5), W / 2, 1040, u, t0 + 0.35)
+    for o in p.get("also", [])[:1]:
+        noun = bv.SAY_UNIT[o["market_code"]]
+        slam(fr, label(f"{o['actual']:g} {noun.upper()}. {o['side'].upper()} {o['line']:g} "
+                       f"{'HIT' if o['hit'] else 'MISSED'}", 70, fill=GOLD, tilt=2.5), W / 2, 1250, u,
+             on(noun.split()[-1]))
+
+
+def scene_honest(fr, d, u, p, f, on, c):
+    made, of = p["before"]
+    rise(fr, label("THE SAME CALL ON HIM", 80), W / 2, 300, u, 0.0)
+    rise(fr, label(f"THIS SEASON, BEFORE {f['day'].upper()}", 62, fill=NIGHT, ink=PAPER, tilt=2.5), W / 2, 420, u, 0.15)
+    slam(fr, glyph(f"{made} FOR {of}", 300, fill=GOLD, face=HEAVY, glow=GOLD), W / 2, 760, u, on("was") - 0.05)
+    if p.get("tier") == "small":
+        rise(fr, label("OUR LOWEST CONFIDENCE TIER", 70, fill=c["accent"]), W / 2, 1100, u, on("lowest"))
+    rise(fr, label("WE POST THOSE TOO", 84, fill=PAPER, tilt=-2.5), W / 2, 1260, u, on("was") + 0.6)
+
+
+SCENES = {"result": scene_result, "honest": scene_honest, "hook": scene_hook, "matchup": scene_matchup, "turn": scene_turn, "why": scene_why,
           "call": scene_call, "catch": scene_catch, "lesson": scene_lesson, "end": scene_end}
 
 
@@ -717,7 +911,7 @@ def render(path, p, draft=False, fps=60, own=None, want=None):
     text = " ".join(s for _, s, _ in parts)
     with tempfile.TemporaryDirectory() as tmp:
         (sound, marks), cost = say(text, tmp, draft,
-                                   " ".join(f"{DIRECT[k]} {s}" for k, s, _ in parts))
+                                   " ".join(f"{DIRECT.get(k, '[excited]')} {s}" for k, s, _ in parts))
         if len(marks) != len(text.split()):
             raise SystemExit(f"the voice gave {len(marks)} word times for {len(text.split())} words")
         beats = cut_beats(parts, marks)
@@ -731,8 +925,9 @@ def render(path, p, draft=False, fps=60, own=None, want=None):
         cloth = bb.rgb(bb.CLOTH)
         tints = {"hook": home, "matchup": away, "turn": home, "why": home, "call": home,
                  "catch": mixc(cloth, (20, 72, 59), 0.6), "end": cloth}
-        tints["lesson"] = tints["catch"]
-        grounds = {t: stadium(t, seed=3) for t in set(tints.values())}
+        tints.update(lesson=tints["catch"], honest=tints["catch"], result=home)
+        # Each colour of ground is its own stadium, so a cut changes the place and not only the tint.
+        grounds = {t: stadium(t, seed=3 + n) for n, t in enumerate(sorted(set(tints.values())))}
         bright = {t: ImageEnhance.Brightness(g).enhance(1.35) for t, g in grounds.items()}
         shot = art.headshot(p.get("headshot"))
         look = {"accent": accent, "big": portrait(shot, 900, mixc(accent, PAPER, 0.35)),
@@ -784,7 +979,7 @@ def render(path, p, draft=False, fps=60, own=None, want=None):
                 d.rectangle([0, 0, W * t / total, 8], fill=GOLD + (255,))
                 if u < 0.14:                      # the cut: a flash that is gone in four frames
                     fr = Image.blend(fr, Image.new("RGB", (W, H), PAPER), 0.5 * (1 - u / 0.14))
-                if kind == "call":
+                if kind == "call" and p.get("actual") is None:
                     k = u - on(p["side"])
                     if 0 <= k < 0.3:              # the call lands and the frame takes the hit
                         fr = ImageChops.offset(fr, int(20 * math.sin(k * 130) * (1 - k / 0.3)),
@@ -808,12 +1003,17 @@ def render(path, p, draft=False, fps=60, own=None, want=None):
             elif kind == "turn":
                 fx.append((snd.impact(), s + 0.02, 0.9))
                 for k in range(len(p["form"])):
-                    fx.append((snd.hat(), word.get("thrown", s + 0.8) - 0.25 + k * 0.07, 0.5))
+                    fx.append((snd.hat(), word.get(parts[0][2].get("turn_cue", "thrown"), s + 0.8) - 0.25 + k * 0.07, 0.5))
                 fx.append((snd.ding(1318.5), ws[-1][0], 0.45))
             elif kind == "why":
                 fx.append((snd.ding(1568.0), word.get("twenty", s + 1.5), 0.3))
             elif kind == "catch":
-                fx.append((snd.impact(), word.get("minus", s + 1.2), 0.85))
+                fx.append((snd.impact(), word.get("minus", word.get("plus", s + 1.2)), 0.85))
+            elif kind == "result":
+                fx.append((snd.riser(), word.get(parts[0][2]["result_cue"], s + 1.0) - 0.9, 0.45))
+                fx.append((snd.impact(), word.get(parts[0][2]["result_cue"], s + 1.0), 1.0))
+            elif kind == "honest":
+                fx.append((snd.impact(), word.get("was", s + 2.0), 0.8))
             elif kind == "end":
                 fx.append((snd.impact(), s + 0.02, 0.8))
         mixed = snd.mix(sound, total, fx, own)
@@ -829,11 +1029,11 @@ def render(path, p, draft=False, fps=60, own=None, want=None):
     words = len(text.split())
     spoke = marks[-1][0] + marks[-1][1] - marks[0][0]
     hook = parts[0][2]["hook"]
-    made = {"renderer": RENDERER, "structure": "matchup against the count", "hook": hook["kind"],
+    made = {"renderer": RENDERER, "structure": parts[0][2]["story"], "hook": hook["kind"],
             "hook_said": hook["text"], "hook_picture": [hook["plate"], hook["tease"]],
             "hook_seconds": round(beats[1][2][0][0], 1),
             "hook_candidates": [{k: c[k] for k in ("kind", "text", "rated", "score", "dropped")}
-                                for c in parts[0][2]["hooks"]],
+                                for c in parts[0][2].get("hooks", [])],
             "hook_scores_are": "a judgment made before posting, not a measure of how it did",
             "words": words, "words_per_minute": round(words / spoke * 60), "seconds": round(total, 1),
             "scenes": len(parts), "seconds_per_scene": round(total / len(parts), 1), "fps": fps,
@@ -848,15 +1048,40 @@ def render(path, p, draft=False, fps=60, own=None, want=None):
     path.with_suffix(".json").write_text(json.dumps(made, indent=2) + "\n", encoding="utf-8")
     if not draft:
         intel.register(path, {
-            "format": "pick", "objective": "explain a pick before the game, as a story",
+            "format": "pick" if p.get("actual") is None else ("called" if p["hit"] else "miss"),
+            "objective": "explain a pick before the game, as a story" if p.get("actual") is None
+            else "show how a pick came in, with how the same call had gone before",
+            "result": None if p.get("actual") is None else ("hit" if p["hit"] else "miss"),
             "player": p["player_name"], "team": p.get("team"), "game": p.get("game"),
             "market": p["market_code"], "side": p["side"], "tier": p.get("tier"), "script": text,
             "parts": [s for _, s, _ in parts], "seconds": total, "scenes": [k for k, _, _ in parts],
-            "evidence": ["opponent rank", "last ten", "average", "inside the 20", "price needed"],
+            "evidence": [k for k, _, _ in parts[1:-1]],
             "against": 2, "voice": VOICE_ID, "music": own is not None, "variants": made,
             "arms": {"hook": hook["kind"]},
             "facts": {"line": p.get("line"), "prior": p.get("prior"), "chance": p.get("chance")}})
     return made
+
+
+def graded(name, market, pid, since=None):
+    """A graded pick from the public record, with his other picks of that game
+    and how the same call on him had gone earlier in the season."""
+    import pandas as pd
+    hist = pd.DataFrame(bp.get(bp.API, f"players/{pid}/edge_history", limit=60)["history"])
+    hist["player"], hist["player_id"] = name, int(pid)
+    hist["game_date"] = pd.to_datetime(hist["game_date"])
+    hist = hist[hist["hit"].notna()]
+    last = hist[hist["market_code"] == market]["game_date"].max()
+    p = bv.past_pick(bp.API, hist, name, market, pd.Timestamp(since) if since else last)
+    day = pd.Timestamp(p["kickoff"][:10])
+    p["also"] = [{"market_code": o.market_code, "side": o.recommended_side, "line": float(o.line),
+                  "actual": float(o.actual), "hit": bool(o.hit)}
+                 for o in hist[(hist["game_date"] == day) & (hist["market_code"] != market)
+                               & (hist["hit"].astype(bool) == p["hit"])].itertuples()]
+    start = pd.Timestamp(year=day.year if day.month > 8 else day.year - 1, month=9, day=1)
+    same = hist[(hist["market_code"] == market) & (hist["recommended_side"] == p["side"])
+                & (hist["game_date"] < day) & (hist["game_date"] >= start)]
+    p["before"] = (int(same["hit"].astype(bool).sum()), len(same))
+    return p
 
 
 def selftest():
@@ -871,6 +1096,17 @@ def selftest():
     assert [len(b[2]) for b in beats] == [2, 1]
     c = [{"kind": "a", "rated": 9.0, "dropped": None}, {"kind": "b", "rated": 8.0, "dropped": None},
          {"kind": "c", "rated": 9.9, "dropped": "the numbers do not support it"}]
+    assert two(112) == "a hundred twelve" and spoken(112.5) == "a hundred twelve and a half" and nth(22) == "22ND"
+    q = {"player_name": "A B", "market_code": "recs", "side": "under", "line": 3.5, "price": -155, "prior": 2.7,
+         "chance": 0.57, "kickoff": "2026-12-10T20:15:00-05:00", "form": [4, 4, 1, 3, 3, 5, 0, 3, 3, 3],
+         "tiles": [0, 0, ["3.7", "CATCHES THE VIKINGS ALLOW", "TO RBS. 4TH FEWEST"]]}
+    got = story(q)
+    assert [k for k, _, _ in got] == ["hook", "turn", "matchup", "call", "catch", "lesson", "end"], got
+    assert got[0][2]["hook"]["kind"] == "recent run against" and "once in eight games" in got[1][1]
+    assert "fourth fewest catches to running backs" in got[2][1] and got[0][2]["matchup_agrees"]
+    q.update(actual=1.0, hit=True, tier="small", before=(0, 5), also=[])
+    got = story(q)
+    assert [k for k, _, _ in got] == ["hook", "call", "result", "honest", "end"] and "zero for five" in got[3][1]
     assert pick_hook(c)["kind"] == "a" and pick_hook(c, ["a"])["kind"] == "b" and pick_hook(c, want="b")["kind"] == "b"
     print("selftest passed")
 
@@ -881,14 +1117,25 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("folder")
     ap.add_argument("--player", required=True)
+    ap.add_argument("--called", metavar="MARKET:ID", help="after the game: tell how this player's pick in "
+                    "this market came in, e.g. rec_yds:1325. Read from the public record")
+    ap.add_argument("--since", default=None, help="--called only: the first day to look for the pick")
     ap.add_argument("--draft", action="store_true", help="silent and free")
     ap.add_argument("--fps", type=int, default=60)
     ap.add_argument("--hook", help="open this way, by its kind, whatever the ranking says")
     ap.add_argument("--music", help="a track of my own; the machine's usual one if not given")
     a = ap.parse_args()
     folder = Path(a.folder)
-    picks = json.loads((folder / "posted.json").read_text(encoding="utf-8"))["picks"]
-    p = next((x for x in picks if x["player_name"].lower() == a.player.lower()), None)
+    if a.called:
+        p = graded(a.player, *a.called.split(":"), since=a.since)
+    elif (folder / "posted.json").exists():
+        picks = json.loads((folder / "posted.json").read_text(encoding="utf-8"))["picks"]
+        p = next((x for x in picks if x["player_name"].lower() == a.player.lower()), None)
+    else:                                         # straight off the board as it stands
+        rows = [e for e in bp.get(bp.API, "edges", limit=500)["edges"]
+                if e["player_name"].lower() == a.player.lower()]
+        p = (bp.hydrate(bp.API, rows, 1) or [None])[0]
+    folder.mkdir(parents=True, exist_ok=True)
     if p is None:
         raise SystemExit(f"no pick on {a.player} in {folder}")
     name = re.sub(r"[^a-z]+", "-", p["player_name"].lower()).strip("-")

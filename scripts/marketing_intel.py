@@ -650,8 +650,9 @@ def register(path, meta):
         m["voice_chars"] = len(script) if meta.get("voice") else 0
         con = db()
         m["strategy"] = strategy.version(con)
-        m["caption"] = strategy.caption({**m, "parts": parts, "facts": meta.get("facts") or {}},
-                                        arms.get("caption"), arms.get("cta"))
+        # A builder that writes its own caption says so; that is the one that gets posted.
+        m["caption"] = meta.get("caption") or strategy.caption(
+            {**m, "parts": parts, "facts": meta.get("facts") or {}}, arms.get("caption"), arms.get("cta"))
         aid = hashlib.sha1(f"{path.name}|{script}".encode()).hexdigest()[:10]
         cols = ["id", "made_at", "path"] + list(m)
         # Rendering the same video again must not untie it from its reel.

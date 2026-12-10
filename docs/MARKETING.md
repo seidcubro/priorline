@@ -461,6 +461,21 @@ games running against the pick, the matchup running against it, how seldom he
 has done it, or, for a graded pick, what he had been doing before we went the
 other way.
 
+### In the queue, and what lands in Drive
+
+From 9 December the queue makes a `pick` and a `called` video with
+`build_reel.py`. Every other format still comes from `build_video.py`. Nothing
+else about the queue changed: the server fills it, my machine's hourly task
+renders between the render hours, each video is checked, and it is copied to the
+Drive outbox. Posting is by hand.
+
+Each story video lands with two captions of its own: `<video>-caption.txt` for
+Instagram and `<video>-x-caption.txt` for X, which is kept to 280 characters. Both
+carry the notice and tags: the player, both teams, #NFLProps, #PlayerProps, #NFL
+and the night (#TNF, #MNF). On X the tags are dropped from the end until it fits.
+
+A take that is already kept is free and is not weighed against the day's limit.
+
 ### How it opens
 
 The voice is ElevenLabs' `eleven_v3` at its loosest setting, with a direction for

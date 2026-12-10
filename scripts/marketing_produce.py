@@ -213,8 +213,12 @@ def steps(job, cfg):
         return posts / name, [
             [py, str(here / "build_posts.py"), "game", "--team", home, "--players",
              f"{job['player']}:{job['market']}", "--name", name],
-            video + [str(posts / name), "--player", job["player"]] + voice
-            + (["--arms", arms] if arms else [])]
+            # The story video. It finds its own opening and reads the beat from produce.json.
+            [py, str(here / "build_reel.py"), str(posts / name), "--player", job["player"]]]
+    if fmt == "called" and job.get("player_id"):
+        out = posts / f"{day}-auto-{q}-{fmt}"
+        return out, [[py, str(here / "build_reel.py"), str(out), "--player", job["player"],
+                      "--called", f"{job['market']}:{job['player_id']}"]]
     if fmt in ("called", "miss"):
         out = posts / f"{day}-auto-{q}-{fmt}"
         flag = "--called" if fmt == "called" else "--missed"
@@ -334,7 +338,7 @@ def work(limit=None, run=subprocess.run, say=print):
         started = time.time()
         note, ok, voiced = "", True, False
         for cmd in cmds:
-            voiced = voiced or "build_video.py" in " ".join(cmd)
+            voiced = voiced or "build_video.py" in " ".join(cmd) or "build_reel.py" in " ".join(cmd)
             try:
                 got = run(cmd, capture_output=True, text=True, cwd=str(intel.ROOT),
                           timeout=RENDER_LIMIT)
@@ -425,7 +429,10 @@ def selftest(tmp):
     cfg = {"engine": "eleven", "music": "beat.mp3"}
     f, cmds = steps({"format": "pick", "player": "Test Player", "market": "recs",
                      "game": "Bears at Lions", "arms": {"hook": "number first"}}, cfg)
-    assert len(cmds) == 2 and "Lions" in cmds[0] and "hook=number first" in cmds[1]
+    assert len(cmds) == 2 and "Lions" in cmds[0] and cmds[1][1].endswith("build_reel.py")
+    f, cmds = steps({"format": "called", "player": "T P", "market": "recs", "player_id": 9,
+                     "kickoff": "2026-11-27T01:20:00"}, cfg)
+    assert cmds[0][1].endswith("build_reel.py") and "recs:9" in cmds[0]
     f, cmds = steps({"format": "lesson", "subject": "What a tier is", "text": "Words."}, cfg)
     assert "--card" in cmds[0] and "Words." in cmds[0] and "beat.mp3" in cmds[0]
     f, cmds = steps({"format": "miss", "player": "T P", "market": "recs",

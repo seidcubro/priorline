@@ -817,15 +817,16 @@ def say(text, tmp, draft, voiced=None):
     con, cfg = research.db(), intel.config()["production"]
     voiced = voiced or text
     cost = len(voiced) / 1000 * cfg["voice_dollars_per_1000_chars"]
-    no = research.room(con, "voice", cost, cfg)
-    if no:
-        raise SystemExit(f"not voiced: {no}")
     # A take is kept, so drawing the same words again costs nothing.
     key = hashlib.sha1(json.dumps([voiced, VOICE, VOICE_ID, VOICE_MODEL]).encode()).hexdigest()[:16]
     kept = bv.MODEL / "takes" / f"{key}.npz"
     if kept.exists():
         got = np.load(kept, allow_pickle=False)
         return tighten(got["sound"].astype(float) / 32000, json.loads(str(got["marks"]))), 0.0
+    # Only a new take is weighed against the limit; a kept one was paid for already.
+    no = research.room(con, "voice", cost, cfg)
+    if no:
+        raise SystemExit(f"not voiced: {no}")
     bv.ELEVEN_SETTINGS, bv.ELEVEN_MODEL = VOICE, VOICE_MODEL
     sound, marks = bv.eleven(voiced, VOICE_ID, tmp, 0)
     marks = [m for m in marks if not m[2].startswith("[")]
@@ -1050,8 +1051,12 @@ def render(path, p, draft=False, fps=60, own=None, want=None):
             "voice_dollars": round(cost, 3)}
     path.with_suffix(".txt").write_text("\n\n".join(s for _, s, _ in parts) + "\n", encoding="utf-8")
     path.with_suffix(".json").write_text(json.dumps(made, indent=2) + "\n", encoding="utf-8")
+    ig, x = captions_for(p, parts[0][2])
+    path.with_name(path.stem + "-caption.txt").write_text(ig, encoding="utf-8")
+    path.with_name(path.stem + "-x-caption.txt").write_text(x, encoding="utf-8")
     if not draft:
         intel.register(path, {
+            "caption": ig,
             "format": "pick" if p.get("actual") is None else ("called" if p["hit"] else "miss"),
             "objective": "explain a pick before the game, as a story" if p.get("actual") is None
             else "show how a pick came in, with how the same call had gone before",
@@ -1091,6 +1096,47 @@ def graded(name, market, pid, since=None):
     return p
 
 
+NIGHT_TAG = {"Thursday": "#TNF", "Monday": "#MNF", "Sunday": "#NFLSunday", "Saturday": "#NFLSaturday"}
+
+
+def captions_for(p, f):
+    """The words to post under it, for Instagram and for X. Each video gets
+    its own. They say what the video says and no more: the pick, the case,
+    the numbers, where to find the rest, the notice, and the tags."""
+    import marketing_strategy as strategy
+    name, side, noun, line = p["player_name"], p["side"], f["noun"], f"{p['line']:g}"
+    num = lambda v: f"{v:.1f}" if v < 10 else f"{v:.0f}"   # noqa: E731
+    tags = (strategy.tags({"player": name, "format": "pick", "game": p.get("game")}).split()
+            + ["#NFL", NIGHT_TAG.get(f["day"], "#NFLPicks")])
+    count = f"{f['did']} of his last {f['games']} games"
+    if p.get("actual") is not None:
+        lead = f"{name} had gone {f['way']} {line} {noun} in {count}. PriorLine had the {side}."
+        body = [f"Our model said {num(p['prior'])}. He finished with {p['actual']:g}."]
+        body += [f"He had {o['actual']:g} {bv.SAY_UNIT[o['market_code']]} against a line of {o['line']:g}. "
+                 f"We had that {o['side']} too." for o in p.get("also", [])[:1]]
+        more = "Every pick goes up before kickoff and gets graded in public. Free at priorline.io. No card."
+        short = f"{lead} Our model said {num(p['prior'])}. He finished with {p['actual']:g}."
+    else:
+        lead = f"{name}, {f['day']} night: {side} {line} {noun}."
+        body = [f"He has {f['did_it']} that number in just {count}."]
+        if f.get("allow") is not None and f.get("matchup_agrees", True):
+            body.append(f"{f['matchup_said'][0].upper()}{f['matchup_said'][1:]}.")
+        body.append(f"Our model projects {num(p['prior'])}. The line is {line}. PriorLine has the {side}.")
+        more = "The full board is free at priorline.io. No card."
+        short = f"{lead} He has {f['did_it']} it in just {count}. Our model projects {num(p['prior'])}."
+    ig = "\n\n".join([lead] + body + [more, NOTICE, " ".join(tags)]) + "\n"
+    # X allows 280. The notice always goes; tags are dropped from the end until it fits.
+    keep = list(tags)
+    while True:
+        x = f"{short} priorline.io\n\n{NOTICE}" + ("\n\n" + " ".join(keep) if keep else "")
+        if len(x) <= 280 or not keep:
+            break
+        keep.pop()
+    if len(x) > 280:
+        x = f"{lead} priorline.io\n\n{NOTICE}"
+    return ig, x + "\n"
+
+
 def selftest():
     assert spoken(2.5) == "two and a half" and spoken(2.0) == "two" and spoken(3.8) == "three point eight" and spoken(91.47) == "about ninety-one"
     assert price_said(-220) == "minus two twenty" and price_said(150) == "plus one fifty"
@@ -1117,6 +1163,10 @@ def selftest():
     q["honest"] = True
     got = story(q)
     assert [k for k, _, _ in got] == ["hook", "call", "result", "honest", "end"] and "zero for five" in got[3][1]
+    q.update(game="Vikings at Patriots", also=[{"market_code": "recs", "side": "under", "line": 7.5, "actual": 2.0}])
+    ig, x = captions_for(q, got[0][2])
+    assert NOTICE in ig and NOTICE in x and len(x) <= 281 and "#TNF" in ig and "#AB" in ig, (ig, x)
+    assert "-155" not in ig + x and "!" not in ig + x and "for five" not in ig + x
     assert pick_hook(c)["kind"] == "a" and pick_hook(c, ["a"])["kind"] == "b" and pick_hook(c, want="b")["kind"] == "b"
     print("selftest passed")
 
@@ -1155,10 +1205,14 @@ def main():
     if p is None:
         raise SystemExit(f"no pick on {a.player} in {folder}")
     name = re.sub(r"[^a-z]+", "-", p["player_name"].lower()).strip("-")
-    path = folder / f"reel-{name}{'-draft' if a.draft else ''}.mp4"
+    # Named like every other video, so the checks and the outbox treat it as one.
+    path = folder / f"video-reel-{name}{'-draft' if a.draft else ''}.mp4"
     made = render(path, p, draft=a.draft, fps=a.fps, own=my_track(a.music), want=a.hook)
     print(json.dumps(made, indent=2))
     print(f"written to {path}")
+    if not a.draft and intel.OUTBOX[0]:
+        import post_outbox
+        post_outbox.send(folder)
 
 
 if __name__ == "__main__":

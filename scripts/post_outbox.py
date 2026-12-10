@@ -62,9 +62,9 @@ def unfit(mp4) -> str | None:
 
 
 def belongs(mp4) -> tuple[str, ...]:
-    """The files that are one video: itself, its caption and its script."""
+    """The files that are one video: itself, its captions and its script."""
     stem = Path(mp4).stem
-    return (f"{stem}.mp4", f"{stem}-caption.txt", f"{stem}.txt")
+    return (f"{stem}.mp4", f"{stem}-caption.txt", f"{stem}-x-caption.txt", f"{stem}.txt")
 
 
 def hold(mp4, why: str) -> int:

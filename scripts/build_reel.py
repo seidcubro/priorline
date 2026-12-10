@@ -275,7 +275,8 @@ def story_count(p):
                       + f["matchup_said"] + ".", f))
     parts.append(("call", f"So our model projects {spoken(p['prior'])} against a line of {line}, which "
                           f"puts us on the {side}.", f))
-    return parts + price_beats(p, f) + [("end", "PriorLine. Our prior, their line.", f)]
+    # The price moves between the video and the game, so it is only said when asked for.
+    return parts + (price_beats(p, f) if p.get("say_price") else []) + [("end", "PriorLine. Our prior, their line.", f)]
 
 
 def story_called(p):
@@ -303,7 +304,8 @@ def story_called(p):
               + "".join(f" {spoken(o['actual']).capitalize()} {bv.SAY_UNIT[o['market_code']]}, against a line of "
                         f"{spoken(o['line'])}, and we had that {o['side']} too." for o in p.get("also", [])[:1]), f)]
     b = p.get("before")                       # (came in, made): the same call on him earlier this season
-    if b and b[1] >= 3:
+    # Off unless asked for: a recap is an advertisement, and the full record is on the site.
+    if p.get("honest") and b and b[1] >= 3:
         low = "that was our lowest confidence tier, and " if p.get("tier") == "small" else ""
         if b[0] * 2 < b[1]:
             parts.append(("honest", f"Full honesty, though: {low}before {f['day']}, that same call on him was "
@@ -311,7 +313,7 @@ def story_called(p):
         else:
             parts.append(("honest", f"That same call on him is now {two(b[0] + p['hit'])} for "
                                     f"{two(b[1] + 1)} this season.", f))
-    return parts + [("end", "We post the misses too. PriorLine. Our prior, their line.", f)]
+    return parts + [("end", "Every pick goes up before kickoff. PriorLine. Our prior, their line.", f)]
 
 
 def story(p, recent=(), want=None):
@@ -322,7 +324,8 @@ def story(p, recent=(), want=None):
         return story_called(p)
     try:
         if p["market_code"] == "pass_td":
-            return story_matchup(p, recent, want)
+            return [b for b in story_matchup(p, recent, want)
+                    if p.get("say_price") or b[0] not in ("catch", "lesson")]
     except SystemExit:
         pass
     return story_count(p)
@@ -1101,10 +1104,13 @@ def selftest():
          "chance": 0.57, "kickoff": "2026-12-10T20:15:00-05:00", "form": [4, 4, 1, 3, 3, 5, 0, 3, 3, 3],
          "tiles": [0, 0, ["3.7", "CATCHES THE VIKINGS ALLOW", "TO RBS. 4TH FEWEST"]]}
     got = story(q)
-    assert [k for k, _, _ in got] == ["hook", "turn", "matchup", "call", "catch", "lesson", "end"], got
+    assert [k for k, _, _ in got] == ["hook", "turn", "matchup", "call", "end"], got
+    assert [k for k, _, _ in story({**q, "say_price": True})][-3:] == ["catch", "lesson", "end"]
     assert got[0][2]["hook"]["kind"] == "recent run against" and "once in eight games" in got[1][1]
     assert "fourth fewest catches to running backs" in got[2][1] and got[0][2]["matchup_agrees"]
     q.update(actual=1.0, hit=True, tier="small", before=(0, 5), also=[])
+    assert [k for k, _, _ in story(q)] == ["hook", "call", "result", "end"]
+    q["honest"] = True
     got = story(q)
     assert [k for k, _, _ in got] == ["hook", "call", "result", "honest", "end"] and "zero for five" in got[3][1]
     assert pick_hook(c)["kind"] == "a" and pick_hook(c, ["a"])["kind"] == "b" and pick_hook(c, want="b")["kind"] == "b"
@@ -1119,6 +1125,9 @@ def main():
     ap.add_argument("--player", required=True)
     ap.add_argument("--called", metavar="MARKET:ID", help="after the game: tell how this player's pick in "
                     "this market came in, e.g. rec_yds:1325. Read from the public record")
+    ap.add_argument("--honest", action="store_true", help="--called only: also say how the same call "
+                    "on him had gone before")
+    ap.add_argument("--price", action="store_true", help="also say the price and what it needs")
     ap.add_argument("--since", default=None, help="--called only: the first day to look for the pick")
     ap.add_argument("--draft", action="store_true", help="silent and free")
     ap.add_argument("--fps", type=int, default=60)
@@ -1128,6 +1137,7 @@ def main():
     folder = Path(a.folder)
     if a.called:
         p = graded(a.player, *a.called.split(":"), since=a.since)
+        p["honest"] = a.honest
     elif (folder / "posted.json").exists():
         picks = json.loads((folder / "posted.json").read_text(encoding="utf-8"))["picks"]
         p = next((x for x in picks if x["player_name"].lower() == a.player.lower()), None)
@@ -1135,6 +1145,8 @@ def main():
         rows = [e for e in bp.get(bp.API, "edges", limit=500)["edges"]
                 if e["player_name"].lower() == a.player.lower()]
         p = (bp.hydrate(bp.API, rows, 1) or [None])[0]
+    if p is not None:
+        p["say_price"] = a.price
     folder.mkdir(parents=True, exist_ok=True)
     if p is None:
         raise SystemExit(f"no pick on {a.player} in {folder}")

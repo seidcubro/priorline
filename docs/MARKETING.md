@@ -338,14 +338,14 @@ off. They live in `config.json` beside the record on the server.
 | `stop` | false | ends research, the queue and rendering at once |
 | `auto_decide` | true | lets a settled experiment change how videos are made |
 | `production.on` | true | the queue and rendering |
-| `production.max_videos_per_day` | 2 | |
+| `production.max_videos_per_day` | 4 | a ceiling, not a target: nothing under `min_score` is made to reach it |
 | `production.max_spend_per_day` | 1.00 | dollars of voice, estimated |
 | `production.max_spend_per_month` | 15.00 | |
 | `production.voice_dollars_per_1000_chars` | 0.30 | the estimate the ledger uses; set it to what the voice plan charges |
 | `production.voice_providers` | eleven | a machine set to another voice does not render |
 | `production.render_hours` | 8, 23 | my machine's own clock |
 | `production.min_score` | 0.55 | nothing ranked lower is queued |
-| `production.formats` | all twelve | |
+| `production.formats` | eleven, no `miss` | a video that only announces a miss is not made; misses stay on the site, in the receipt and in the weekly recap |
 | `production.experiment_share` | 0.5 | how much of a day may try a version that is not today's way |
 | `research.on` | true | |
 | `research.daily_model` | haiku | Reads the morning's counts, and reads each page in the weekly reading |
@@ -475,6 +475,31 @@ carry the notice and tags: the player, both teams, #NFLProps, #PlayerProps, #NFL
 and the night (#TNF, #MNF). On X the tags are dropped from the end until it fits.
 
 A take that is already kept is free and is not weighed against the day's limit.
+
+The outbox is laid out by day, from 9 December:
+
+    PriorLine Outbox/2026-12-10/01 - Prediction Receipt - Smith Njigba/video.mp4
+                                                                      /instagram-caption.txt
+                                                                      /x-caption.txt
+                               /02 - Upcoming Projection - .../
+                               /DAILY-BRIEF.md
+
+The day is the day the post was built. The number is the order it arrived and
+does not change. `DAILY-BRIEF.md` is written again each time something lands:
+what is there, the order and time of day to post it, why each was made (from the
+plan's own reasons), anything held back, what the voice cost on this machine, and
+which experiments are open. A link in an X caption is tagged `?utm_source=x`, so
+visits from X are counted apart from Instagram's.
+
+The voice is counted in two ledgers and once in each: the server's, from the
+characters my machine reports when a queued job ends, which is what the queue is
+held to; and my machine's own, which the story video charges before it calls the
+voice. Neither is sent to the other. The server's figure leaves out the few
+dozen characters of direction the story video adds, about two cents a video.
+
+Not built: X posts of their own kind (threads, graphics made for X), reading X's
+numbers, a plan made the night before for the next day, and a queued job seen
+through the new renderer from the server to a published post.
 
 ### How it opens
 

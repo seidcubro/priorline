@@ -337,6 +337,13 @@ def work(limit=None, run=subprocess.run, say=print):
             continue
         started = time.time()
         note, ok, voiced = "", True, False
+        try:                                  # what the daily brief says about why this was made
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / "why.txt").write_text(
+                "; ".join(str(b) for b in (job.get("why") or [job.get("subject", "")]))
+                + f" (ranked {job.get('score', 0):.2f})\n", encoding="utf-8")
+        except (OSError, TypeError, ValueError):
+            pass
         for cmd in cmds:
             voiced = voiced or "build_video.py" in " ".join(cmd) or "build_reel.py" in " ".join(cmd)
             try:

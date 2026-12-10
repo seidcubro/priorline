@@ -141,7 +141,7 @@ DEFAULT_CONFIG = {
     "auto_decide": True,
     "production": {
         "on": True,
-        "max_videos_per_day": 2,
+        "max_videos_per_day": 4,
         "max_spend_per_day": 1.00,
         "max_spend_per_month": 15.00,
         # An estimate of what the voice costs, used only to keep the ledger.
@@ -150,7 +150,9 @@ DEFAULT_CONFIG = {
         # Hours of my machine's own clock between which it may render.
         "render_hours": [8, 23],
         "min_score": 0.55,
-        "formats": ["pick", "called", "miss", "best", "receipt", "stat", "lesson", "product",
+        # No "miss": a video that only announces a miss is not made (9 December 2026).
+        # Every miss stays on the site, and in the receipt and the weekly recap.
+        "formats": ["pick", "called", "best", "receipt", "stat", "lesson", "product",
                     "versus", "compare", "weekly", "model"],
         # The share of a day's videos that may try a version that is not today's way.
         "experiment_share": 0.5,
@@ -1538,7 +1540,7 @@ def selftest():
                            ).fetchone()[0] == 2       # both kept, one marked as the copy
         con.close()
         (HOME / "config.json").write_text("{not json", encoding="utf-8")
-        assert config()["production"]["max_videos_per_day"] == 2
+        assert config()["production"]["max_videos_per_day"] == 4
         (HOME / "config.json").unlink()
         # History from another copy is added once and never overwrites.
         con = db()

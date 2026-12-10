@@ -1096,6 +1096,8 @@ def graded(name, market, pid, since=None):
     return p
 
 
+# Tagged, so a visit from X is counted as one. Instagram captions cannot carry a link.
+SITE_X = "priorline.io/?utm_source=x"
 NIGHT_TAG = {"Thursday": "#TNF", "Monday": "#MNF", "Sunday": "#NFLSunday", "Saturday": "#NFLSaturday"}
 
 
@@ -1128,12 +1130,12 @@ def captions_for(p, f):
     # X allows 280. The notice always goes; tags are dropped from the end until it fits.
     keep = list(tags)
     while True:
-        x = f"{short} priorline.io\n\n{NOTICE}" + ("\n\n" + " ".join(keep) if keep else "")
+        x = f"{short} {SITE_X}\n\n{NOTICE}" + ("\n\n" + " ".join(keep) if keep else "")
         if len(x) <= 280 or not keep:
             break
         keep.pop()
     if len(x) > 280:
-        x = f"{lead} priorline.io\n\n{NOTICE}"
+        x = f"{lead} {SITE_X}\n\n{NOTICE}"
     return ig, x + "\n"
 
 

@@ -40,9 +40,10 @@ AGENT = {"User-Agent": "priorline-marketing"}
 TOP = 8                       # how long the day's list is
 # What a week of posts should be made of. A starting point to be tested, not a
 # finding: nothing here has been measured yet.
-MIX = {"pick": 0.22, "receipt": 0.17, "stat": 0.12, "best": 0.08, "lesson": 0.07,
-       "product": 0.07, "miss": 0.05, "called": 0.05, "versus": 0.06, "compare": 0.04,
-       "weekly": 0.04, "model": 0.03}
+# From 9 December 2026: four in ten are picks before a game, three in ten are
+# picks that came in, the rest is numbers, the product, and something new.
+MIX = {"pick": 0.32, "best": 0.08, "called": 0.20, "receipt": 0.10, "stat": 0.07, "versus": 0.04,
+       "compare": 0.04, "product": 0.05, "lesson": 0.05, "weekly": 0.03, "model": 0.02, "miss": 0.0}
 # The formats build_video.py can make today. The rest are ranked and shown as
 # waiting, so the list is honest about what the mix is short of.
 CAN_MAKE = {"pick", "called", "miss", "receipt", "best", "stat", "lesson", "product",

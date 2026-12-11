@@ -79,9 +79,22 @@ def came_in(day):
             if kick.date() >= day or list(intel.POSTS.glob(f"*called*{slug(p['player_name'])}*/*.mp4")):
                 continue
             p = bp.grade(bp.API, dict(p))
-            if p.get("hit") and (best is None or (p.get("star") or 0) > (best.get("star") or 0)):
+            if p.get("hit") and on_record(p) and (best is None or (p.get("star") or 0) > (best.get("star") or 0)):
                 best = p
     return best
+
+
+def on_record(p):
+    """Whether the graded record holds this same call and has it as right. A
+    pick posted early is not always the one the record ends with: the line
+    and even the side can change before kickoff, and the record is what the
+    site shows."""
+    day = dt.date.fromisoformat(p["kickoff"][:10])
+    for h in bp.get(bp.API, f"players/{p['player_id']}/edge_history", limit=40)["history"]:
+        if (h["market_code"] == p["market_code"] and h.get("hit") is not None
+                and abs((dt.date.fromisoformat(str(h["game_date"])[:10]) - day).days) <= 1):
+            return bool(h["hit"]) and h["recommended_side"] == p["side"]
+    return False
 
 
 def stories(day):

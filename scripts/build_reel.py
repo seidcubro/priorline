@@ -208,7 +208,7 @@ def matchup(p, f):
     t = (p.get("tiles") or [None, None, None])[2]
     m = t and re.search(r"(?:TO (\w+)\. )?(\d+)(?:ST|ND|RD|TH) (MOST|FEWEST)", t[2])
     who = t and re.search(r"^(.*?) THE (\w+) ALLOW", t[1])
-    if not m or not who:
+    if not m or not who or int(m.group(2)) > 10:   # the middle of the league argues nothing
         return None
     most = m.group(3) == "MOST"
     group = GROUPS.get(m.group(1) or "")
@@ -1193,6 +1193,10 @@ def main():
     folder = Path(a.folder)
     if a.called:
         p = graded(a.player, *a.called.split(":"), since=a.since)
+        if not p["hit"]:
+            # The record is what counts. A pick posted early can come in while the one the
+            # record holds, at its last line and side, does not: that is not a receipt.
+            raise SystemExit(f"the record has {p['player_name']} {p['side']} {p['line']:g} and it did not come in")
         p["honest"] = a.honest
     elif (folder / "posted.json").exists():
         picks = json.loads((folder / "posted.json").read_text(encoding="utf-8"))["picks"]

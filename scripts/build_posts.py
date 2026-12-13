@@ -393,10 +393,9 @@ def pick_slide(path, p):
     y += 62
     c.text(pad, y, UNIT[p["market_code"]], bb.ITALIC, 46, dim)
     y += 78
-    col = inner / 3
+    col = inner / 2      # no price: it moves after the slide is made, and the site has it
     for i, (label, value) in enumerate((("OUR PRIOR", f"{p['prior']:.1f}"),
-                                        ("THEIR LINE", f"{p['line']:.1f}"),
-                                        ("PRICE", price(p["price"])))):
+                                        ("THEIR LINE", f"{p['line']:.1f}"))):
         c.text(pad + col * i, y, label, bb.CAPS, 19, dim, track=0.1)
         c.text(pad + col * i, y + 62, value, bb.SERIF, 58, ink)
     y += 112
@@ -597,8 +596,6 @@ def x_card(path, label, hook, others, r):
                 c.text(x, base, p["player_name"], bb.SERIF, ns, cream)
                 c.text(x, base + 32, UNIT[p["market_code"]], bb.ITALIC, 22, dim)
                 c.text(x + rw, base, call(p), bb.SERIF, 36, gold, align="r")
-                c.text(x + rw, base + 32, price(p["price"]), bb.CAPS, 17, dim,
-                       track=0.1, align="r")
             else:
                 # A long card: one line a pick.
                 base = ry + row / 2 + 10
@@ -616,10 +613,8 @@ def x_card(path, label, hook, others, r):
               bb.mix(bb.CLOTH, bb.CREAM, 0.45), cream, dim, bb.rgb(bb.CLOTH))
         c.text(x, top + 70 + 330 + 62, said(hook), bb.SANS_BOLD, 30, cream)
         c.text(x, top + 70 + 330 + 112,
-               f"Our prior {hook['prior']:.1f}. Their line {hook['line']:.1f}. "
-               f"Priced {price(hook['price'])}.", bb.SANS, 26, dim)
-    if r:
-        c.text(pad, h - pad - 78, record_line(r, brief=True), bb.SANS, 24, dim)
+               f"Our prior {hook['prior']:.1f}. Their line {hook['line']:.1f}.", bb.SANS, 26, dim)
+    # No record line on the card for X either (13 December 2026).
     bb.footer(c, pad, gold, dim, size=20)
     c.save(path)
 

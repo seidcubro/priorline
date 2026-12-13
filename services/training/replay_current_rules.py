@@ -72,7 +72,7 @@ def load(eng):
     d = pd.read_sql(text("""
         SELECT r.market_code, r.game_date, r.player_name, r.source,
                r.line, r.hit, r.projection_median AS p50,
-               r.price_american,
+               r.price_american, r.win_prob,
                g.week
         FROM prop_edge_results r
         LEFT JOIN LATERAL (
@@ -340,6 +340,12 @@ def main():
         cfg = decide(prior, back)
         idx = live.index[live["week"] == w]
         labels = tier_week(live.loc[idx], cfg).tolist()
+        # Elite the way the board labels it now: the picks we gave the best
+        # chance, as many as the gap made. ELITE_BY=gap replays the old rule.
+        if gap_tier.ELITE_BY == "chance":
+            chance = [None if pd.isna(v) else float(v)
+                      for v in live.loc[idx, "win_prob"]]
+            labels = gap_tier.elite_by_chance(labels, chance, [True] * len(idx))
         # Strong and medium the way the board cuts them now: from everything
         # under elite, every market together, by the price. Without this the
         # replay was tiering strong and medium by gap bands, a rule the board
@@ -359,6 +365,12 @@ def main():
     print()
     report("WALK FORWARD -- what the board would actually have published",
            live, "tier_wf")
+    for t in ("elite", "strong"):
+        g = live[live["tier_wf"] == t]
+        if len(g):
+            print(f"  {t} by ELITE_BY={gap_tier.ELITE_BY}: {g['hit'].mean():.1%} "
+                  f"on {len(g)}, needed {g['needed'].mean():.1%}")
+    print()
 
     # Where does the edge actually stop?
     #

@@ -145,7 +145,7 @@ def hooks(p, f):
          f"{often.title()}. That's how many times {name} has thrown {ask} touchdowns in his last "
          f"{two(f['games'])} games, and {day} night he gets the matchup everybody wants.",
          f"{f['did']} OF {f['games']}", "AND THE MATCHUP EVERYBODY WANTS", "matchup"),
-        ("right, wrong price", 7.5, p["chance"] < f["need"],
+        ("right, wrong price", 7.5, bool(p.get("say_price")) and p["chance"] < f["need"],   # only when asked for
          f"There's a difference between being right about a player and getting a fair price on "
          f"him, and {name} on {day} night is a good example.",
          "RIGHT ABOUT THE PLAYER", "WRONG PRICE?", "price"),

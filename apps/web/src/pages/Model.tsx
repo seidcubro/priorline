@@ -515,14 +515,16 @@ gap  = |model median − book line| / line   (the distance, as a share of the li
           <p>
             A tier is a position on the night&rsquo;s board, not a threshold.
             Inside each market every priced prop is ranked by its gap, and the
-            top fifth is Elite. Everything else, in every market, is then
-            ranked together by the chance its own price implies for the side
-            picked.
+            top fifth of each sets how many Elite picks the board has. Those
+            places go to the picks the model gives the best chance of landing,
+            every market together. Everything else is then ranked together by
+            the chance its own price implies for the side picked. Until 13
+            December 2026 the Elite places went to the widest gaps themselves.
           </p>
           <Grid
             head={["Tier", "How it is chosen", "On the site"]}
             rows={[
-              ["Elite", "top fifth of its market, by gap", "put forward as a pick"],
+              ["Elite", "the best chance of landing, by the model", "put forward as a pick"],
               ["Strong", "top of the rest, by price", "shown, not put forward"],
               ["Medium", "next of the rest, by price", "shown, not put forward"],
               ["Small", "everything else", "graded, not shown"],

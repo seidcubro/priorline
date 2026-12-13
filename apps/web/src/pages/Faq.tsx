@@ -235,12 +235,12 @@ function Plain() {
 
       <QA q="What do the tiers mean?" id="tiers">
         <p>
-          A tier is a ranking, not a score. Inside each market, every prop on
-          the board is lined up by how far our number sits from the
-          sportsbook&rsquo;s line, measured as a share of the line. The top
-          fifth is <strong>Elite</strong>, the next fifth is{" "}
-          <strong>Strong</strong>, the next is <strong>Medium</strong>, and the
-          rest is <strong>Small</strong>.
+          A tier is a ranking, not a score. <strong>Elite</strong> is the
+          picks the model gives the best chance of landing, out of everything
+          on the board. How many there are is set by how far our numbers sit
+          from the sportsbook&rsquo;s lines: about a fifth of each market we
+          rank. The next are <strong>Strong</strong>, then{" "}
+          <strong>Medium</strong>, and the rest is <strong>Small</strong>.
         </p>
         <p>
           Elite is the only tier put forward as a pick. Strong and Medium are

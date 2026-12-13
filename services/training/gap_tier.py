@@ -606,6 +606,54 @@ def tiers_by_rank(gaps, market_code: str) -> list:
 PRICE_TIERS = os.getenv("PRICE_TIERS", "1") != "0"
 
 
+# Elite is the picks we give the best chance, not the widest gap.
+#
+# The gap rule put elite under strong on the one number a reader looks at:
+# this season elite was right 58.6% of the time and strong 63.1%, because
+# strong is cut on the price and so holds the heaviest favourites. A top tier
+# that is right less often than the one under it reads as broken, whatever
+# each needed.
+#
+# Ranked instead by the chance we give our own side, every market in one pool,
+# with strong and medium still cut on the price from what is left
+# (lab/training/elite_hit_rate.py, on the 13,089 graded picks of two seasons,
+# each week ranked on its own):
+#
+#               elite            strong
+#     2025      59.0% on 631     58.6% on 631
+#     2026      63.3% on 441     58.5% on 441
+#
+# Elite was at or over strong in 12 weeks of 15 this season and in both
+# halves of it, and against its prices it did no worse than the gap rule in
+# either season (+3.8 and -1.9 points, where the gap rule made 0.0 and -3.2).
+#
+# The gap still decides HOW MANY picks are elite: the count is whatever
+# tiers_by_rank made it, so the board shows as many as it did. ELITE_BY=gap
+# puts the old rule back.
+ELITE_BY = os.getenv("ELITE_BY", "chance")
+
+
+def elite_by_chance(tiers, chance, eligible) -> list:
+    """Move the elite label to the rows we give the best chance.
+
+    `tiers` is the board as tiers_by_rank left it, `chance` what we give each
+    row's own side, `eligible` whether the row may be ranked at all. As many
+    rows are elite afterwards as before. A row that loses the label goes back
+    to small, which puts it in the pool recut_by_price draws strong and medium
+    from. Ties go to the row the gap had as elite, then to board order.
+    """
+    tiers = list(tiers)
+    n = tiers.count("elite")
+    pool = [i for i in range(len(tiers)) if eligible[i]
+            and chance[i] is not None and math.isfinite(chance[i])]
+    if not n or len(pool) < n:
+        return tiers
+    order = sorted(pool, key=lambda i: (-chance[i], tiers[i] != "elite", i))
+    top = set(order[:n])
+    return ["elite" if i in top else ("small" if t == "elite" else t)
+            for i, t in enumerate(tiers)]
+
+
 def recut_by_price(tiers, implied, eligible) -> list:
     """Re-cut strong and medium from one pool under elite, by price.
 

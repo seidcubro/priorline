@@ -2797,6 +2797,13 @@ def main():
             labels = gap_tier.tiers_by_rank(
                 out.loc[idx, "gap_share"].tolist(), code)
             out.loc[idx, "edge_tier"] = labels
+        # Elite goes to the picks we give the best chance, as many as the
+        # gap made. See gap_tier.elite_by_chance.
+        if gap_tier.ELITE_BY == "chance":
+            chance = (pd.to_numeric(out["win_prob"], errors="coerce")
+                      .astype(float).tolist())
+            out["edge_tier"] = gap_tier.elite_by_chance(
+                out["edge_tier"].tolist(), chance, out["notes"].isna().tolist())
         # Elite is settled. Strong and medium are now drawn from everything
         # under it, every market together, by the price. See
         # gap_tier.recut_by_price for the nine weeks that decided it.

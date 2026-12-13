@@ -501,24 +501,39 @@ Not built: X posts of their own kind (threads, graphics made for X), reading X's
 numbers, a plan made the night before for the next day, and a queued job seen
 through the new renderer from the server to a published post.
 
-### The night before
+### The day before
 
-`scripts/marketing_nightly.py` runs on my machine at nine every night, from the
-scheduled task "PriorLine nightly posts", and makes the next day's posts so
-they are in Drive by midnight:
+The rule from 13 December: a day's posts are in Drive by noon the day before,
+every day, named for the day and the player.
 
-1. a card of up to five picks from that day's games: the slides, `x-card.png`,
-   `instagram-caption.txt`, `x-caption.txt`, and `x-thread.txt`, which is the
-   card as a run of X posts, one a pick
-2. a story video for each of the two best-known picks on the card
-3. a story video of one posted pick that has come in and has no video yet
+`scripts/marketing_daybefore.py` runs on the server every hour at forty past,
+from `priorline-posts.timer` through `deploy/run_posts.sh`, and makes whatever
+tomorrow and the day after are still missing. The day after is made early on
+purpose, so an hour or a morning that fails costs nothing. It runs in a small
+image of its own (`deploy/posts.Dockerfile`), reads the board through the
+public API, and puts the finished posts in Google Drive with rclone. A day gets:
 
-`--day 2026-12-10` makes a given day, `--dry` says what it would make. A day
-with no games gets only the third. It needs my machine on at nine; what it did
-is in `marketing/.cache/nightly.log`. The hourly queue still runs beside it and
-may make a video of the same pick the next day.
+1. a card of up to five picks, when that day has games
+2. two story videos of picks from that day's games, or from the next games
+   when the day has none, never a player who had a video that week
+3. a video of a pick that came in: one when there are picks, two when not
 
-The slides and their captions carry no price from 10 December.
+It needs, once: an rclone remote named `gdrive` in
+`/etc/priorline/rclone/rclone.conf`, `ELEVENLABS_API_KEY` in
+`/etc/priorline/env`, and the fonts and the beat in Drive under
+`PriorLine Outbox/_server`, which are not in the repository. It was rehearsed
+in that image on my own machine; the Drive step was not.
+
+It never makes a video of a pick that lost, and nothing here sells honesty.
+The site holds the whole record.
+
+In Drive: `PriorLine Outbox / December 14 / December 14, Matthew Stafford (video)`,
+with `video.mp4`, an `Instagram` folder and an `X` folder in each, and `POST THESE.txt` for
+the day. `--day 2026-12-14` makes one day, `--dry` says what it would make.
+What it did is in `/var/log/priorline/posts.log`.
+
+The hourly queue no longer renders: it made a day's videos on that day, too
+late to post. It still collects the numbers. `QUEUE_RENDERS=1` turns it back on.
 
 ### How it opens
 

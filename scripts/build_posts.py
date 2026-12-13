@@ -1126,9 +1126,10 @@ def pregame_captions(out, lead, picks, r, tag):
         return " ".join(x for x in (said(q) + "." if q["form"] and on * 10 >= 6 * len(q["form"]) else "",
                                     last if leans else "") if x)
     ig = "\n".join([head, ""]
-                   + [f"{q['player_name'].upper()}: {call(q).lower()} {UNIT[q['market_code']]}. {why(q)}"
+                   + [f"{q['player_name'].upper()}: {call(q).lower()} {UNIT[q['market_code']]}. "
+                      f"{why(q) or 'Our model projects ' + format(q['prior'], '.1f') + '.'}"
                       for q in picks]
-                   + ["", "Swipe for the numbers behind each one. Every pick is graded in public, win or lose.",
+                   + ["", "Swipe for the numbers behind each one.",
                       "", "The full board is free at priorline.io (link in bio). No card.", "", LEGAL, "",
                       " ".join(tags)])
     rows = [f"{q['player_name']} {call(q).lower()} {TIGHT[q['market_code']]}" for q in picks]
@@ -1143,11 +1144,11 @@ def pregame_captions(out, lead, picks, r, tag):
     thread = [x] + [
         "\n".join(t for t in (f"{q['player_name']}: {call(q).lower()} {UNIT[q['market_code']]}.",
                               why(q), f"Our model: {q['prior']:.1f}. The line: {num(q['line'])}.") if t)[:280]
-        for q in picks] + [f"Every pick is graded in public, win or lose. The full board is free: {SITE_X}\n\n{LEGAL}"]
+        for q in picks] + [f"Every pick on the board, with the numbers behind it. Free: {SITE_X}\n\n{LEGAL}"]
     (out / "instagram-caption.txt").write_text(ig + "\n", encoding="utf-8")
     (out / "x-caption.txt").write_text(x + "\n", encoding="utf-8")
     (out / "x-thread.txt").write_text(
-        "Post the first with x-card.png, then each of the rest as a reply to the one before.\n\n"
+        "Post the first with the picture, then each of the rest as a reply to the one before.\n\n"
         + "\n\n".join(f"--- {i} of {len(thread)} ---\n{t}" for i, t in enumerate(thread, 1)) + "\n",
         encoding="utf-8")
     if (out / "caption.txt").exists():
@@ -1223,8 +1224,7 @@ def pregame(api, rows, label, lead, folder, limit, tag, week):
     for p in picks:
         art_pick(out / f"ig-{n:02d}-{slug(p['player_name'])}.png", p)
         n += 1
-    if r:
-        art_trust(out / f"ig-{n:02d}-why-trust-these.png", r)
+    # No record slide on a card of picks (13 December 2026): the record is on the site.
     art_x(out / "x-card.png", label, hook, rest)
     pregame_captions(out, lead, picks, r, tag)
     (out / "posted.json").write_text(json.dumps(

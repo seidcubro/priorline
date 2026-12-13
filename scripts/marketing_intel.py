@@ -1355,6 +1355,11 @@ def sync(quiet=False):
     # numbers must never cost anything.
     if not quiet:
         return
+    # The queue renders a day's videos on that day, which is too late to post
+    # them (13 December 2026). marketing_daybefore.py makes them the day
+    # before; QUEUE_RENDERS turns this back on.
+    if not os.environ.get("QUEUE_RENDERS"):
+        return
     try:
         import marketing_produce
         marketing_produce.work(say=lambda *a: None)
@@ -1487,6 +1492,7 @@ def selftest():
         started = []
         real = (marketing_produce.work, globals()["server"], globals()["remote"], globals()["push"])
         marketing_produce.work = lambda **k: started.append(1)
+        os.environ["QUEUE_RENDERS"] = "1"
         globals()["server"] = lambda: {"api": "x", "key": "y"}
         globals()["remote"] = lambda *a, **k: {"alerts": []}
         globals()["push"] = lambda **k: 0

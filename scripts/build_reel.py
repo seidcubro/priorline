@@ -270,6 +270,16 @@ def story_count(p):
                          "text": f"{times(f['did']).capitalize()} in his last {two(f['games'])} games. That's how "
                                  f"often {name} has {f['did_it']} {line} {noun}.",
                          "plate": f"{f['did']} OF {f['games']}", "tease": f"{f['way'].upper()} {p['line']:g}"}
+            # The opening already said the count, so the next line says what he averaged.
+            # His average is said only when it is on the pick's side of the line.
+            mean = round(sum(p["form"]) / len(p["form"]), 1) if p.get("form") else None
+            if mean is not None and (mean < p["line"]) == (side == "under"):
+                f["turn_cue"] = "averaged"
+                turn = f"Over those {two(f['games'])} games he's averaged {spoken(mean)} {noun}."
+            else:
+                f["turn_cue"] = "other"
+                turn = (f"The other {two(f['games'] - f['did'])}, he "
+                        f"{'stayed under' if side == 'under' else 'went over'}.")
     parts = [("hook", f["hook"]["text"], f), ("turn", turn, f)]
     if has:
         parts.append(("matchup", ("And " if f["matchup_agrees"] else "That's even though ")
@@ -1116,7 +1126,7 @@ def captions_for(p, f):
         body = [f"Our model said {num(p['prior'])}. He finished with {p['actual']:g}."]
         body += [f"He had {o['actual']:g} {bv.SAY_UNIT[o['market_code']]} against a line of {o['line']:g}. "
                  f"We had that {o['side']} too." for o in p.get("also", [])[:1]]
-        more = "Every pick goes up before kickoff and gets graded in public. Free at priorline.io. No card."
+        more = "This week's picks are up now. Free at priorline.io. No card."
         short = f"{lead} Our model said {num(p['prior'])}. He finished with {p['actual']:g}."
     else:
         lead = f"{name}, {f['day']} night: {side} {line} {noun}."

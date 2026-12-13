@@ -1,0 +1,26 @@
+# Tomorrow's posts and the day after's, made and put in Google Drive.
+# See deploy/run_posts.sh.
+#
+#   systemctl start priorline-posts
+#   tail -n 30 /var/log/priorline/posts.log
+
+[Unit]
+Description=PriorLine posts for the days ahead
+After=docker.service network-online.target
+Requires=docker.service
+Wants=network-online.target
+OnFailure=priorline-alert@posts.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/priorline
+EnvironmentFile=/etc/priorline/env
+ExecStart=/bin/sh deploy/run_posts.sh
+TimeoutStartSec=90min
+User=priorline
+Group=docker
+StandardOutput=append:/var/log/priorline/posts.log
+StandardError=append:/var/log/priorline/posts.log
+
+[Install]
+WantedBy=multi-user.target

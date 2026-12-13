@@ -183,6 +183,8 @@ def send(folder) -> int:
     """Copy a post folder's finished files into the outbox: the day's folder,
     then a numbered folder of its own."""
     folder = Path(folder)
+    if os.environ.get("PRIORLINE_NO_OUTBOX"):   # marketing_daybefore.py lays its own posts out
+        return 0
     box = where()
     if box is None:
         print("  no outbox folder set, so nothing was copied to the phone "

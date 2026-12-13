@@ -1,0 +1,14 @@
+# Every hour at forty past. A day's posts are due in Drive by noon the day
+# before, so there are a dozen tries before the deadline, and Persistent makes
+# up an hour missed while the box was down.
+
+[Unit]
+Description=PriorLine posts, hourly
+
+[Timer]
+OnCalendar=*-*-* *:40:00
+Persistent=true
+Unit=priorline-posts.service
+
+[Install]
+WantedBy=timers.target

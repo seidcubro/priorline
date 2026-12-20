@@ -988,8 +988,11 @@ def my_track(given=None):
     kept = bv.MODEL / "produce.json"
     cfg = json.loads(kept.read_text(encoding="utf-8")) if kept.exists() else {}
     name = given or cfg.get("music")
-    if not name or not Path(name).exists():
+    if not name:
         return None
+    if not Path(name).exists():
+        # It used to fall back to the made beat without a word, and five videos went out with it.
+        raise SystemExit(f"the beat is set to {name} and that file is not there")
     # "music_start" is where the drop is, in seconds: the intro and the
     # producer's tag before it are never played.
     own = bv.decode(name)[int(RATE * (0 if given else cfg.get("music_start", 0))):]

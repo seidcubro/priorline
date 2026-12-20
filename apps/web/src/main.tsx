@@ -20,6 +20,7 @@ import '@fontsource-variable/archivo/wdth.css'
 import '@fontsource-variable/besley/wght.css'
 import '@fontsource-variable/besley/wght-italic.css'
 import './index.css'
+import Growth from './pages/Growth'
 
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
@@ -38,6 +39,8 @@ ReactDOM.createRoot(document.getElementById('root')!).render(
           <Route path="/privacy" element={<Privacy />} />
           <Route path="/responsible-gambling" element={<ResponsibleGambling />} />
           <Route path="/accessibility" element={<Accessibility />} />
+          {/* Mine. Not linked, not indexed, and empty without the key. */}
+          <Route path="/growth" element={<Growth />} />
           {/* Anything else. Without this an unknown path rendered the nav and
               an empty page, which reads as a broken site rather than a wrong
               address. */}

@@ -113,8 +113,10 @@ def on_record(p):
     for h in bp.get(bp.API, f"players/{p['player_id']}/edge_history", limit=40)["history"]:
         if (h["market_code"] == p["market_code"] and h.get("hit") is not None
                 and abs((dt.date.fromisoformat(str(h["game_date"])[:10]) - day).days) <= 1):
-            return bool(h["hit"]) and h["recommended_side"] == p["side"]
-    return False
+            # The record's own day for the game. A night game's kickoff is the next
+            # day in UTC, and looking the pick up again by that date found nothing.
+            return str(h["game_date"])[:10] if h["hit"] and h["recommended_side"] == p["side"] else ""
+    return ""
 
 
 def came_in(day, want):
@@ -140,7 +142,7 @@ def came_in(day, want):
         try:
             p = bp.grade(bp.API, dict(p))
             if p.get("hit") and on_record(p):
-                out.append(p)
+                out.append({**p, "game_date": on_record(p)})
         except Exception as err:   # noqa: BLE001
             say(f"    could not grade {p['player_name']}: {err}")
     return out
@@ -192,7 +194,7 @@ def build(day, edges, dry):
         out.mkdir(parents=True, exist_ok=True)
         (out / "title.txt").write_text(f"{p['player_name']} Called It (video)", encoding="utf-8")
         run([HERE / "build_reel.py", out, "--player", p["player_name"], "--called",
-             f"{p['market_code']}:{p['player_id']}", "--since", p["kickoff"][:10]])
+             f"{p['market_code']}:{p['player_id']}", "--since", p.get("game_date") or p["kickoff"][:10]])
 
 
 # What goes where in a post's Drive folder: (file name ends with, folder, name there).

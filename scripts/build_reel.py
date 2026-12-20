@@ -339,27 +339,29 @@ def story_called(p):
 def elite_record(api=None, today=None):
     """How the elite picks have gone, as wins and losses, or None.
 
-    Last week when the site can give it and it is a winning week of twenty
-    picks or more; else the season as the site's front page has it. A record
-    that is not clearly a winning one is not said: the site shows all of it.
+    Always the picks as they were published under the elite label, never a
+    later re-ranking of them. Last week when it was a clearly winning week of
+    twenty picks or more; else the season, when it has more wins than losses.
+    Otherwise nothing is said: the site shows all of it.
     Returns (wins, losses, 'last week' or 'this season')."""
     api = api or bp.API
     today = today or dt.datetime.now(bp.ET).date()
     tue = today - dt.timedelta(days=(today.weekday() - 1) % 7)      # the last Tuesday: a week ends on Monday
     tries = [("last week", "record/by_tier", {"source": "live", "since": tue - dt.timedelta(days=6),
                                               "until": tue - dt.timedelta(days=1)}, "edge_tier", "hit_rate"),
-             ("this season", "record/replay", {}, "tier", "hit")]
+             ("this season", "record/by_tier", {"source": "live",
+                                                "season": today.year - (today.month < 8)}, "edge_tier", "hit_rate")]
     for when, path, q, tier, rate in tries:
         try:
             got = bp.get(api, path, **q)
         except Exception:   # noqa: BLE001
             continue
-        if q and "since" not in got:        # an API that does not know the dates would answer for every season
+        if "since" in q and "since" not in got:   # an API that does not know the dates would answer for every season
             continue
         for r in got.get("tiers", []):
             if r.get(tier) == "elite" and r.get("picks") and r.get(rate) is not None:
                 won = round(r[rate] * r["picks"])
-                if r["picks"] >= 20 and won >= 0.55 * r["picks"]:
+                if r["picks"] >= 20 and won >= (0.55 if "since" in q else 0.52) * r["picks"]:
                     return won, r["picks"] - won, when
     return None
 
@@ -1268,17 +1270,17 @@ def captions_for(p, f):
 def _selftest_record():
     assert [tally(n) for n in (31, 305, 179, 200)] == ["thirty-one", "three oh five", "one seventy-nine", "two hundred"]
     week = {"tiers": [{"edge_tier": "elite", "picks": 48, "hit_rate": 31 / 48}], "since": "2026-12-08"}
-    season = {"tiers": [{"tier": "elite", "picks": 484, "hit": 0.63}]}
+    season = {"tiers": [{"edge_tier": "elite", "picks": 484, "hit_rate": 0.63}]}
     real = bp.get
     try:
-        bp.get = lambda api, path, **q: week if path == "record/by_tier" else season
+        bp.get = lambda api, path, **q: week if "since" in q else season
         assert elite_record() == (31, 17, "last week")
         week["tiers"][0]["hit_rate"] = 0.5                      # a losing or even week is not said
         assert elite_record() == (305, 179, "this season")
         del week["since"]                                       # an API without the dates is not believed
         week["tiers"][0]["hit_rate"] = 0.9
         assert elite_record() == (305, 179, "this season")
-        season["tiers"][0]["hit"] = 0.5
+        season["tiers"][0]["hit_rate"] = 0.5
         assert elite_record() is None
     finally:
         bp.get = real

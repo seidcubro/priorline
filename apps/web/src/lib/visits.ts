@@ -96,7 +96,7 @@ function view(path: string): void {
   send(body);
 }
 
-/** A named thing that happened on a page. Nothing calls this yet. */
+/** A named thing that happened on a page. */
 export function count(name: string): void {
   send({ kind: "event", name, path: window.location.pathname });
 }
@@ -105,7 +105,9 @@ export function count(name: string): void {
 export function useVisits(): void {
   const { pathname } = useLocation();
   useEffect(() => {
-    view(pathname);
+    // My own reading of the numbers is not a visit.
+    if (pathname === "/growth") leave();
+    else view(pathname);
   }, [pathname]);
   useEffect(() => {
     const hidden = () => {

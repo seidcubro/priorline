@@ -20,6 +20,7 @@ import TierLedger from "../components/TierLedger";
 import Pager from "../components/Pager";
 import PageTitle from "../components/PageTitle";
 import { fullDateTime, kickoff, price as fmtOdds } from "../lib/format";
+import { count as tally } from "../lib/visits";
 
 import {
   AGAINST_NUMBER_NOTE, MARKET_ORDER, againstNumber, isTdCount, isYesNo,
@@ -225,6 +226,11 @@ export default function EdgesDashboard() {
     const t = setTimeout(() => setDebouncedSearch(search), 250);
     return () => clearTimeout(t);
   }, [search]);
+  // One count for a search, not one a keystroke: only the first letter typed.
+  const searching = search.length > 0;
+  useEffect(() => {
+    if (searching) tally("search_player");
+  }, [searching]);
 
   useEffect(() => {
     fetchEdgesSummary().then(setSummary).catch(() => setSummary(null));
@@ -534,6 +540,7 @@ export default function EdgesDashboard() {
               aria-selected={active}
               className={`ps-viewtab${active ? " is-active" : ""}`}
               onClick={() => {
+                tally(`view_${key}`);
                 setBestOnly(key === "best");
                 setExactTier(key === "elite" ? "elite" : "");
                 // "Most likely" is an ordering, not a filter: every tier, the
@@ -589,6 +596,7 @@ export default function EdgesDashboard() {
           label="Tier"
           value={exactTier}
           onChange={(v) => {
+            if (v) tally(`tier_${v}`);
             setExactTier(v as EdgeTier | "");
             setBestOnly(false);
           }}
@@ -902,7 +910,7 @@ export default function EdgesDashboard() {
                           className="tier value-chip"
                           title="The under on a high line, where the under has come in more often than its price needs."
                         >
-                          Value
+                          High-Line Under
                         </span>
                       )}
                     </span>

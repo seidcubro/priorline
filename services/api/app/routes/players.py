@@ -1,7 +1,9 @@
 """Player-related API routes."""
 
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+import os
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
@@ -739,3 +741,24 @@ def player_projections(player_id: int, db: Session = Depends(get_db)):
     ).mappings().all()
 
     return {"ok": True, "player_id": player_id, "projections": [dict(r) for r in rows]}
+
+
+@router.get("/sitemap/players.xml")
+def players_sitemap(db: Session = Depends(get_db)):
+    """The player pages worth finding: everyone with a prop on the board now or
+    graded in the last four months. The site serves this at /sitemap-players.xml.
+    The static sitemap left players out because a hand-kept list goes stale;
+    this one is the database, so it cannot."""
+    ids = db.execute(text("""
+        SELECT player_id FROM prop_edges WHERE player_id IS NOT NULL
+        UNION
+        SELECT player_id FROM prop_edge_results
+        WHERE player_id IS NOT NULL AND game_date >= CURRENT_DATE - 120
+        ORDER BY 1
+    """)).scalars().all()
+    site = os.getenv("SITE_URL", "https://priorline.io").rstrip("/")
+    body = ('<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'
+            + "".join(f"  <url><loc>{site}/players/{int(i)}</loc></url>\n" for i in ids)
+            + "</urlset>\n")
+    return Response(body, media_type="application/xml", headers={"Cache-Control": "public, max-age=3600"})

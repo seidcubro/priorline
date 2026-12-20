@@ -21,6 +21,7 @@
 
 import { useEffect } from "react";
 import { useLocation } from "react-router-dom";
+import pages from "./pages.json";
 
 const SITE = (import.meta.env.VITE_SITE_URL as string | undefined)?.replace(/\/$/, "")
   ?? "https://priorline.io";
@@ -29,86 +30,16 @@ export type PageMeta = { title: string; description: string; noindex?: boolean }
 
 /** Written for a person searching, not for a keyword counter. Every one of
  *  these says what the page actually shows, because a description that
- *  oversells is a bounce, and a bounce is worse than a lower ranking. */
-export const PAGES: Record<string, PageMeta> = {
-  "/": {
-    title: "PriorLine | NFL player prop projections, graded against the price",
-    description:
-      "Every NFL player prop the sportsbooks post, projected, picked and graded "
-      + "against the price it was offered at. Free, no sportsbook links, and the "
-      + "full record is published, losses included.",
-  },
-  "/signals": {
-    title: "Today's NFL prop signals | PriorLine",
-    description:
-      "Where the model and the sportsbook disagree on this slate's NFL player "
-      + "props: the side the model lands on, how far it sits from the line, and "
-      + "the confidence tier that gap has earned.",
-  },
-  "/projections": {
-    title: "NFL player prop projections this week | PriorLine",
-    description:
-      "Projected receptions, receiving and rushing yards, passing yards, attempts "
-      + "and completions for every NFL skill player and quarterback this week, "
-      + "beside the posted line.",
-  },
-  "/record": {
-    title: "Track record: how often PriorLine is right | PriorLine",
-    description:
-      "Every published pick, graded against what actually happened. Hit rate "
-      + "beside the rate the prices required, by tier, market and season, "
-      + "including the tiers and weeks that lost.",
-  },
-  "/faq": {
-    title: "How PriorLine works | PriorLine",
-    description:
-      "How the projections are built, in plain English and in detail: the data, "
-      + "the models, how a projection becomes a probability, and what the model "
-      + "is measurably bad at.",
-  },
-  "/model": {
-    title: "The model behind PriorLine | PriorLine",
-    description:
-      "The method behind the projections: features, model families per market, "
-      + "how a gap from the line becomes a confidence tier, and the ideas that "
-      + "were tested and thrown out.",
-  },
-  "/players": {
-    title: "NFL player search | PriorLine",
-    description:
-      "Search any NFL skill player or quarterback for their projections, recent "
-      + "usage and how the model has scored them this season.",
-  },
-  "/terms": {
-    title: "Terms of use | PriorLine",
-    description:
-      "PriorLine is a free research site, not a sportsbook and not betting "
-      + "advice. The terms for using it, in plain language.",
-  },
-  "/privacy": {
-    title: "Privacy | PriorLine",
-    description:
-      "No accounts, no cookies, no outside trackers. What the servers "
-      + "behind PriorLine do and do not record.",
-  },
-  "/responsible-gambling": {
-    title: "Responsible gambling | PriorLine",
-    description:
-      "Most people who bet on sports lose money. Rules that help, signs of a "
-      + "problem, and free, confidential helplines including 1-800-522-4700.",
-  },
-  "/accessibility": {
-    title: "Accessibility | PriorLine",
-    description:
-      "PriorLine targets WCAG 2.2 AA. What has been done, the known limits, "
-      + "and how to report something that does not work for you.",
-  },
-};
+ *  oversells is a bounce, and a bounce is worse than a lower ranking.
+ *
+ *  They live in pages.json so the build can write each page's own head into
+ *  its own HTML file, for the crawlers that never run this script. */
+export const PAGES: Record<string, PageMeta> = pages;
 
 /** A player page is one of hundreds, so it is named at render time. */
 export function playerMeta(name: string): PageMeta {
   return {
-    title: `${name} prop projections and usage | PriorLine`,
+    title: `${name} player props: projections and picks this week | PriorLine`,
     description:
       `${name}'s projected props this week, recent usage and snap share, and how `
       + "the model's projections have scored against the posted lines.",

@@ -4,6 +4,44 @@
 
 import { defineConfig, loadEnv } from 'vite'
 import react from '@vitejs/plugin-react'
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+
+// One HTML file per page, each with its own title, description and address.
+//
+// Every route was served the home page's head, and only a crawler that runs
+// the script ever saw the real one. Google does. Bing, DuckDuckGo and every
+// link preview do not, so to them the record and the projections were the home
+// page eight times over. The words come from src/lib/pages.json, the same file
+// the app reads, and the build stops if index.html no longer holds what this
+// replaces.
+function routePages(site: string) {
+  return {
+    name: 'route-pages',
+    apply: 'build' as const,
+    closeBundle() {
+      const html = readFileSync('dist/index.html', 'utf8')
+      const pages: Record<string, { title: string; description: string }> =
+        JSON.parse(readFileSync('src/lib/pages.json', 'utf8'))
+      const esc = (v: string) => v.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;')
+      const home = pages['/']
+      const description = /content="([^"]*)"/.exec(html.slice(html.indexOf('name="description"')))![1]
+      for (const [path, m] of Object.entries(pages)) {
+        if (path === '/') continue
+        const swap = (from: string, to: string, n: number, s: string) => {
+          if (s.split(from).length - 1 !== n) throw new Error(`route-pages: expected ${n} of ${from}`)
+          return s.split(from).join(to)
+        }
+        let out = swap(`<title>${home.title}</title>`, `<title>${esc(m.title)}</title>`, 1, html)
+        out = swap(`content="${home.title}"`, `content="${esc(m.title)}"`, 2, out)
+        out = swap(`content="${description}"`, `content="${esc(m.description)}"`, 3, out)
+        out = swap(`rel="canonical" href="${site}/"`, `rel="canonical" href="${site}${path}"`, 1, out)
+        out = swap(`property="og:url" content="${site}/"`, `property="og:url" content="${site}${path}"`, 1, out)
+        mkdirSync(`dist${path}`, { recursive: true })
+        writeFileSync(`dist${path}/index.html`, out)
+      }
+    },
+  }
+}
 
 export default defineConfig(({ command, mode }) => {
   // Refuse to build for production without an API base.
@@ -40,7 +78,7 @@ export default defineConfig(({ command, mode }) => {
   }
 
   return {
-    plugins: [react()],
+    plugins: [react(), routePages((loadEnv(mode, process.cwd(), 'VITE_').VITE_SITE_URL ?? '').replace(/\/$/, ''))],
     server: {
       proxy: {
         '/api': {

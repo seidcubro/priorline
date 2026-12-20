@@ -5,6 +5,10 @@
   "framework": "vite",
   "rewrites": [
     {
+      "source": "/sitemap-players.xml",
+      "destination": "https://api.priorline.io/api/v1/sitemap/players.xml"
+    },
+    {
       "source": "/((?!assets/).*)",
       "destination": "/index.html"
     }

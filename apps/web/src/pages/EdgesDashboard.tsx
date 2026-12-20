@@ -72,11 +72,11 @@ function breakEven(price: number | null | undefined): number | null {
 
 // Tiers the board publishes, matching PUBLISHED_TIERS in routes/edges.py.
 //
-// The tier filter offers Elite only, because Elite is the one tier put forward.
-// Strong and Medium are on the board as context and reachable through the view
-// control. Small is computed, stored and graded, and stays off the board; the
+// The tier filter offers each of them on its own. It offered Elite only, next to
+// a button that already did that, so Strong and Medium could not be pulled up
+// alone. Small is computed, stored and graded, and stays off the board; the
 // record page shows it so the tier table does not hide its weakest row.
-const TIERS: EdgeTier[] = ["elite"];
+const TIERS: EdgeTier[] = ["elite", "strong", "medium"];
 const PAGE_SIZE = 50;
 
 function fmtGameDate(e: PropEdge): string {
@@ -202,7 +202,6 @@ export default function EdgesDashboard() {
   const [err, setErr] = useState<string | null>(null);
 
   const [market, setMarket] = useState("");
-  const [minTier, setMinTier] = useState<EdgeTier | "">("");
   // One game at a time, which is how a card for tonight gets built.
   const [eventId, setEventId] = useState("");
   const [side, setSide] = useState<"over" | "under" | "">("");
@@ -244,7 +243,7 @@ export default function EdgesDashboard() {
     setErr(null);
     fetchEdges({
       market_code: market || null,
-      min_tier: (minTier || null) as EdgeTier | null,
+      min_tier: null,
       event_id: eventId || null,
       side: (side || null) as "over" | "under" | null,
       search: debouncedSearch || null,
@@ -265,12 +264,12 @@ export default function EdgesDashboard() {
     return () => {
       cancelled = true;
     };
-  }, [market, minTier, side, debouncedSearch, sort, order, page, bestOnly, exactTier, eventId]);
+  }, [market, side, debouncedSearch, sort, order, page, bestOnly, exactTier, eventId]);
 
   // Reset to page 0 whenever a filter changes.
   useEffect(() => {
     setPage(0);
-  }, [market, minTier, side, debouncedSearch, bestOnly, exactTier, eventId]);
+  }, [market, side, debouncedSearch, bestOnly, exactTier, eventId]);
 
   const markets = useMemo(
     () => summary?.by_market.map((m) => m.market_code) ?? [...MARKET_ORDER],
@@ -432,11 +431,10 @@ export default function EdgesDashboard() {
         <button
           type="button"
           className="ps-stat is-reset"
-          aria-pressed={Boolean(exactTier || bestOnly || minTier || eventId)}
+          aria-pressed={Boolean(exactTier || bestOnly || eventId)}
           onClick={() => {
             setExactTier("");
             setBestOnly(false);
-            setMinTier("");
             setEventId("");
           }}
         >
@@ -536,7 +534,6 @@ export default function EdgesDashboard() {
               aria-selected={active}
               className={`ps-viewtab${active ? " is-active" : ""}`}
               onClick={() => {
-                setMinTier("");
                 setBestOnly(key === "best");
                 setExactTier(key === "elite" ? "elite" : "");
                 // "Most likely" is an ordering, not a filter: every tier, the
@@ -589,15 +586,19 @@ export default function EdgesDashboard() {
           ]}
         />
         <Select
-          label="Minimum tier"
-          value={minTier}
-          onChange={(v) => setMinTier(v as EdgeTier | "")}
+          label="Tier"
+          value={exactTier}
+          onChange={(v) => {
+            setExactTier(v as EdgeTier | "");
+            setBestOnly(false);
+          }}
           minWidth={160}
           options={[
             { value: "", label: "All tiers" },
-            ...TIERS.map((t) => ({
+            // Only the tiers this board publishes, so no option is ever empty by rule.
+            ...TIERS.filter((t) => (summary?.published_tiers ?? TIERS).includes(t)).map((t) => ({
               value: t,
-              label: `${t[0].toUpperCase()}${t.slice(1)} and above`,
+              label: `${t[0].toUpperCase()}${t.slice(1)}`,
             })),
           ]}
         />

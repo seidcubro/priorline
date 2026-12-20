@@ -32,6 +32,15 @@ def test_code_changes_with_the_salt():
     assert "203.0.113.9" not in a and len(a) == 16
 
 
+def test_home_to_board():
+    rows = [row(1, "2026-11-23", "aaa", "s1", "/", landing=True),
+            row(2, "2026-11-23", "aaa", "s1", "/signals"),
+            row(3, "2026-11-23", "bbb", "s2", "/", landing=True),
+            row(4, "2026-11-23", "ccc", "s3", "/signals", landing=True)]
+    got = v.summarise(rows, 7)
+    assert (got["home_sessions"], got["home_to_board"]) == (2, 1)
+
+
 def test_summary_counts_people_sources_and_returns():
     rows = [
         # One person, two days of one week, arriving from Instagram by a tagged link.

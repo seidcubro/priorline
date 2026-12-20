@@ -243,7 +243,14 @@ def summarise(rows: list[dict], days: int) -> dict:
             e["count"] += 1
             e["sources"][came(r)] = e["sources"].get(came(r), 0) + 1
     by_day = group(lambda r: str(r["day"]), views)
+    # Of the visits that began on the home page, how many went on to the board.
+    paths: dict = {}
+    for r in views:
+        paths.setdefault(r["session"], set()).add(r["path"])
+    home = [s for s, r in first.items() if r["path"] == "/" and s in paths]
     return {
+        "home_sessions": len(home),
+        "home_to_board": sum(1 for s in home if "/signals" in paths[s]),
         "ok": True, "days": days, "views": len(views), "visitors": len(people),
         "returning": back, "sessions": len({r["session"] for r in views}),
         "median_seconds": med(length.values()),
@@ -285,8 +292,13 @@ def summary(days: int = Query(28, ge=1, le=400),
                          {"d": since - dt.timedelta(days=max(KEEP_DAYS - days, 0))})
             rows = [dict(r._mapping) for r in conn.execute(text(
                 "SELECT id, day, week, visitor, session, path, landing, source, campaign, "
-                "seconds, narrow, event FROM site_visits WHERE day >= :d"), {"d": since})]
+                "seconds, narrow, event FROM site_visits WHERE day >= :d"),
+                {"d": since - dt.timedelta(days=days)})]
     except SQLAlchemyError as err:
         raise HTTPException(status_code=503, detail=f"visits table not readable: "
                             f"{type(err).__name__}") from None
-    return summarise(rows, days)
+    # The same number of days before these, to say whether a figure went up or down.
+    before = summarise([r for r in rows if r["day"] < since], days)
+    out = summarise([r for r in rows if r["day"] >= since], days)
+    out["previous"] = {k: before[k] for k in ("visitors", "views", "returning", "sessions")}
+    return out

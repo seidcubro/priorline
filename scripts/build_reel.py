@@ -366,6 +366,26 @@ def elite_record(api=None, today=None):
     return None
 
 
+# Four ways to sign off, so the record is one ending among several and which of
+# them brings people to the site can be compared. Each video's is written to its
+# json as "ending".
+ENDINGS = {"product": "Every player. Every game. Free at PriorLine.",
+           "curiosity": "See what our model says about the rest of the slate. PriorLine.",
+           "brand": "PriorLine. Our prior. Their line."}
+
+
+def sign_off(seed):
+    """(kind, words, record or None). The same pick always gets the same
+    ending, so a re-render never changes it. When the record is not one to
+    say, the brand line stands in."""
+    kind = ("record", *ENDINGS)[int(hashlib.sha1(seed.encode()).hexdigest(), 16) % 4]
+    rec = elite_record() if kind == "record" else None
+    if rec:
+        return kind, (f"Our elite picks {'went' if rec[2] == 'last week' else 'are'} {tally(rec[0])} and "
+                      f"{tally(rec[1])} {rec[2]}. PriorLine."), rec
+    return ("brand" if kind == "record" else kind), ENDINGS.get(kind, ENDINGS["brand"]), None
+
+
 def story(p, recent=(), want=None):
     """Which story a pick holds. A graded pick is told as what happened. A
     touchdown-pass pick whose matchup argues against it keeps the story
@@ -1015,12 +1035,11 @@ def recent_hooks(path):
 
 def render(path, p, draft=False, fps=60, own=None, want=None):
     parts = story(p, recent_hooks(path), want)
-    rec = elite_record()
-    if rec and parts[-1][0] == "end":
-        # The record goes where the sign-off was, as wins and losses.
+    ending = None
+    if parts[-1][0] == "end":
+        ending, said, rec = sign_off(f"{p['player_name']} {p.get('market_code')} {p.get('line')}")
         parts[-1][2]["record"] = rec
-        parts[-1] = ("end", f"Our elite picks {'went' if rec[2] == 'last week' else 'are'} {tally(rec[0])} and "
-                            f"{tally(rec[1])} {rec[2]}. PriorLine.", parts[-1][2])
+        parts[-1] = ("end", said, parts[-1][2])
     text = " ".join(s for _, s, _ in parts)
     with tempfile.TemporaryDirectory() as tmp:
         (sound, marks), cost = say(text, tmp, draft,
@@ -1163,7 +1182,7 @@ def render(path, p, draft=False, fps=60, own=None, want=None):
     spoke = marks[-1][0] + marks[-1][1] - marks[0][0]
     hook = parts[0][2]["hook"]
     made = {"renderer": RENDERER, "structure": parts[0][2]["story"], "hook": hook["kind"],
-            "hook_said": hook["text"], "hook_picture": [hook["plate"], hook["tease"]],
+            "hook_said": hook["text"], "ending": ending, "hook_picture": [hook["plate"], hook["tease"]],
             "hook_seconds": round(beats[1][2][0][0], 1),
             "hook_candidates": [{k: c[k] for k in ("kind", "text", "rated", "score", "dropped")}
                                 for c in parts[0][2].get("hooks", [])],
@@ -1268,6 +1287,9 @@ def captions_for(p, f):
 
 
 def _selftest_record():
+    kinds = {sign_off(str(n))[0] for n in range(40)} if elite_record() else set(ENDINGS) | {"record"}
+    assert kinds == {"record", "product", "curiosity", "brand"}, kinds
+    assert sign_off("x") == sign_off("x")
     assert [tally(n) for n in (31, 305, 179, 200)] == ["thirty-one", "three oh five", "one seventy-nine", "two hundred"]
     week = {"tiers": [{"edge_tier": "elite", "picks": 48, "hit_rate": 31 / 48}], "since": "2026-12-08"}
     season = {"tiers": [{"edge_tier": "elite", "picks": 484, "hit_rate": 0.63}]}

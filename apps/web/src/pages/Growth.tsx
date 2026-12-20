@@ -17,6 +17,8 @@ type Row = Record<string, string | number | null>;
 type Summary = {
   days: number; views: number; visitors: number; returning: number; sessions: number;
   median_seconds: number | null; phones: number;
+  home_sessions?: number; home_to_board?: number;
+  previous?: { visitors: number; views: number; returning: number; sessions: number };
   sources: Row[]; campaigns: Row[]; pages: Row[]; daily: Row[]; events: Row[]; notes: string[];
 };
 
@@ -70,6 +72,10 @@ export default function Growth() {
     }
   }
 
+  // Against the same number of days before. Under 30 visitors either way is too few to call.
+  const change = (now: number, was: number | undefined) =>
+    was == null ? "" : now + was < 30 ? ` (was ${was}, too few to compare)` : ` (was ${was})`;
+
   const stat = (label: string, value: string | number, sub: string) => (
     <div className="ps-stat" key={label}>
       <div className="label">{label}</div>
@@ -113,9 +119,14 @@ export default function Growth() {
       {data && (
         <>
           <section className="ps-statgrid" aria-label="Totals">
-            {stat("Visitors", data.visitors, `${data.views} page views`)}
+            {stat("Visitors", data.visitors, `${data.views} page views${change(data.visitors, data.previous?.visitors)}`)}
+            {stat(
+              "Home to board",
+              data.home_sessions ? `${Math.round((100 * (data.home_to_board ?? 0)) / data.home_sessions)}%` : "-",
+              `${data.home_to_board ?? 0} of ${data.home_sessions ?? 0} visits that began on the home page`,
+            )}
             {stat("Pages a visitor", data.visitors ? (data.views / data.visitors).toFixed(1) : "-", `${data.sessions} sessions`)}
-            {stat("Came back", data.returning, "on another day that week")}
+            {stat("Came back", data.returning, `on another day that week${change(data.returning, data.previous?.returning)}`)}
             {stat("On a phone", data.visitors ? `${Math.round((100 * data.phones) / data.visitors)}%` : "-", `${data.phones} visitors`)}
             {stat("Time on a page", data.median_seconds == null ? "-" : `${Math.round(data.median_seconds)}s`, "median")}
           </section>

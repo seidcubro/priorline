@@ -13,6 +13,11 @@ import PageTitle from "../components/PageTitle";
 import { API_BASE } from "../api";
 import { usePageMeta } from "../lib/page-meta";
 
+// The day the board began giving Elite to the picks with the best chance.
+// Elite graded from here on is the forward record of that rule: not the
+// season as published, and not the season re-ranked after the fact.
+const ELITE_RULE_LIVE = "2026-12-20";
+
 type Row = Record<string, string | number | null>;
 type Summary = {
   days: number; views: number; visitors: number; returning: number; sessions: number;
@@ -56,6 +61,7 @@ export default function Growth() {
   const [days, setDays] = useState(28);
   const [data, setData] = useState<Summary | null>(null);
   const [err, setErr] = useState<string | null>(null);
+  const [elite, setElite] = useState<{ picks: number; hit_rate: number } | null>(null);
 
   async function load(span: number) {
     setDays(span);
@@ -66,6 +72,9 @@ export default function Growth() {
       });
       if (!r.ok) throw new Error(r.status === 401 || r.status === 403 ? "That key was refused." : `The API answered ${r.status}.`);
       setData(await r.json());
+      const t = await fetch(`${API_BASE}/record/by_tier?source=live&since=${ELITE_RULE_LIVE}`).then((x) => x.json());
+      // An API that does not echo the date did not filter by it.
+      setElite(t.since ? t.tiers.find((x: { edge_tier: string }) => x.edge_tier === "elite") ?? { picks: 0, hit_rate: 0 } : null);
     } catch (e) {
       setData(null);
       setErr(e instanceof Error ? e.message : "Could not load.");
@@ -126,6 +135,11 @@ export default function Growth() {
               `${data.home_to_board ?? 0} of ${data.home_sessions ?? 0} visits that began on the home page`,
             )}
             {stat("Pages a visitor", data.visitors ? (data.views / data.visitors).toFixed(1) : "-", `${data.sessions} sessions`)}
+            {elite && stat(
+              "Elite since the new rule",
+              `${Math.round(elite.hit_rate * elite.picks)}-${elite.picks - Math.round(elite.hit_rate * elite.picks)}`,
+              elite.picks < 100 ? `since ${ELITE_RULE_LIVE}, too few to judge` : `since ${ELITE_RULE_LIVE}`,
+            )}
             {stat("Came back", data.returning, `on another day that week${change(data.returning, data.previous?.returning)}`)}
             {stat("On a phone", data.visitors ? `${Math.round((100 * data.phones) / data.visitors)}%` : "-", `${data.phones} visitors`)}
             {stat("Time on a page", data.median_seconds == null ? "-" : `${Math.round(data.median_seconds)}s`, "median")}

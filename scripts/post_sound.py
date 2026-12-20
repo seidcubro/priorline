@@ -176,6 +176,33 @@ def ding(freq=1568.0):
     return bell(freq, 0.5) * 0.9 + bell(freq * 1.5, 0.5) * 0.35
 
 
+def tick():
+    """A dry click, as close as a key under a finger."""
+    t = _t(0.03)
+    return (band(_rng.standard_normal(len(t)), 1800, 7000) * np.exp(-t * 260) * 0.9
+            + np.sin(2 * np.pi * 2400 * t) * np.exp(-t * 320) * 0.35)
+
+
+def pop():
+    """A bubble going: a short tone sliding up."""
+    t = _t(0.09)
+    return np.sin(2 * np.pi * np.cumsum(380 + 900 * (t / 0.09)) / RATE) * np.exp(-t * 34) * 0.8
+
+
+def chips(n=7):
+    """A stack of clay chips set down: a run of small hard clacks, each lower."""
+    out = np.zeros(int(RATE * 0.5))
+    at = 0.0
+    for k in range(n):
+        t = _t(0.05)
+        c = (band(_rng.standard_normal(len(t)), 2500, 9000) * np.exp(-t * 150)
+             + np.sin(2 * np.pi * (3100 - 160 * k) * t) * np.exp(-t * 120) * 0.5)
+        i = int(at * RATE)
+        out[i:i + len(c)] += c[:len(out) - i] * (0.55 + 0.45 * _rng.random())
+        at += 0.028 + 0.03 * _rng.random()
+    return out * 0.8
+
+
 def envelope(x, window=0.12):
     n = int(RATE * window)
     return np.convolve(np.abs(x), np.ones(n) / n, mode="same")

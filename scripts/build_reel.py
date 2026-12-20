@@ -81,6 +81,15 @@ def two(n):
     return ONES[n] if n < 20 else TENS[n // 10] + ("-" + ONES[n % 10] if n % 10 else "")
 
 
+def tally(n):
+    """A win or loss count the way a record is said: three oh five, one seventy-nine."""
+    n = int(n)
+    if n < 100:
+        return two(n)
+    rest = n % 100
+    return ONES[n // 100] + (" hundred" if not rest else " oh " + ONES[rest] if rest < 10 else " " + two(rest))
+
+
 def spoken(x):
     """A number the way a person says it: 2.5 is two and a half."""
     whole, part = int(x), round(x - int(x), 2)
@@ -325,6 +334,34 @@ def story_called(p):
             parts.append(("honest", f"That same call on him is now {two(b[0] + p['hit'])} for "
                                     f"{two(b[1] + 1)} this season.", f))
     return parts + [("end", "The next ones are up now, at PriorLine.", f)]
+
+
+def elite_record(api=None, today=None):
+    """How the elite picks have gone, as wins and losses, or None.
+
+    Last week when the site can give it and it is a winning week of twenty
+    picks or more; else the season as the site's front page has it. A record
+    that is not clearly a winning one is not said: the site shows all of it.
+    Returns (wins, losses, 'last week' or 'this season')."""
+    api = api or bp.API
+    today = today or dt.datetime.now(bp.ET).date()
+    tue = today - dt.timedelta(days=(today.weekday() - 1) % 7)      # the last Tuesday: a week ends on Monday
+    tries = [("last week", "record/by_tier", {"source": "live", "since": tue - dt.timedelta(days=6),
+                                              "until": tue - dt.timedelta(days=1)}, "edge_tier", "hit_rate"),
+             ("this season", "record/replay", {}, "tier", "hit")]
+    for when, path, q, tier, rate in tries:
+        try:
+            got = bp.get(api, path, **q)
+        except Exception:   # noqa: BLE001
+            continue
+        if q and "since" not in got:        # an API that does not know the dates would answer for every season
+            continue
+        for r in got.get("tiers", []):
+            if r.get(tier) == "elite" and r.get("picks") and r.get(rate) is not None:
+                won = round(r[rate] * r["picks"])
+                if r["picks"] >= 20 and won >= 0.55 * r["picks"]:
+                    return won, r["picks"] - won, when
+    return None
 
 
 def story(p, recent=(), want=None):
@@ -579,6 +616,42 @@ def counter(d, cx, cy, value, u, start, size, fill, places=1, length=0.5, face=S
     d.text((cx, cy), s, font=ft, fill=fill + (255,), anchor="mm")
 
 
+_FLECKS = [(random.Random(n).uniform(0, 6.283), random.Random(n + 99).uniform(500, 1500),
+            random.Random(n + 7).uniform(8, 20)) for n in range(70)]
+
+
+def burst(d, cx, cy, k, fill, length=1.1):
+    """Flecks thrown out from a point, falling as they go. k is seconds since it went."""
+    if not 0 <= k < length:
+        return
+    for ang, speed, size in _FLECKS:
+        x = cx + math.cos(ang) * speed * k
+        y = cy + math.sin(ang) * speed * k * 0.7 + 1500 * k * k
+        a = int(255 * (1 - k / length))
+        s = size * (1 - 0.5 * k / length)
+        d.polygon([(x, y - s), (x + s * 0.6, y), (x, y + s), (x - s * 0.6, y)], fill=fill + (a,))
+
+
+def sweep(fr, k, length=0.4):
+    """A bar of light crossing the frame on a cut."""
+    if not 0 <= k < length:
+        return fr
+    over = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    x = -500 + (W + 1000) * k / length
+    ImageDraw.Draw(over).polygon([(x, 0), (x + 190, 0), (x - 310, H), (x - 500, H)],
+                                 fill=(255, 255, 255, int(70 * (1 - k / length))))
+    return Image.alpha_composite(fr.convert("RGBA"), over).convert("RGB")
+
+
+_CHIPS = {}
+
+
+def chip(words):
+    if words not in _CHIPS:
+        _CHIPS[words] = label(words, 44, fill=NIGHT, ink=PAPER, tilt=0)
+    return _CHIPS[words]
+
+
 def portrait(shot, height, tint):
     """The player, lit along his edge in the team's colour."""
     if shot is None:
@@ -736,11 +809,25 @@ def scene_catch(fr, d, u, p, f, on, c):
 
 
 def scene_end(fr, d, u, p, f, on, c):
-    slam(fr, glyph("PriorLine", 150, fill=GOLD, glow=GOLD), W / 2, 560, u, 0.0)
-    rise(fr, label("EVERY PICK GRADED IN PUBLIC", 76), W / 2, 800, u, 0.1)
-    rise(fr, label("LOSSES STAY UP", 76, fill=NIGHT, ink=PAPER, tilt=2.5), W / 2, 920, u, 0.2)
-    rise(fr, glyph("priorline.io", 120, fill=PAPER), W / 2, 1130, u, 0.3)
-    rise(fr, label("FREE. NO CARD.", 70, fill=GOLD), W / 2, 1290, u, 0.4)
+    rec = f.get("record")
+    if not rec:
+        slam(fr, glyph("PriorLine", 150, fill=GOLD, glow=GOLD), W / 2, 640, u, 0.0)
+        rise(fr, glyph("priorline.io", 120, fill=PAPER), W / 2, 980, u, 0.2)
+        rise(fr, label("FREE. NO CARD.", 70, fill=GOLD), W / 2, 1150, u, 0.35)
+        return
+    won, lost, when = rec
+    rise(fr, label(f"ELITE PICKS, {when.upper()}", 84), W / 2, 330, u, 0.0)
+    # Sized to the digits, so 31-17 fills the frame and 305-179 still fits it.
+    n1, n2 = len(str(won)), len(str(lost))
+    size = min(380, 980 / (0.62 * (n1 + n2) + 0.5))
+    counter(d, W / 2 - size * (0.25 + 0.31 * n1), 640, won, u, 0.1, size, GOLD, places=0, length=0.7)
+    if u > 0.1:
+        d.text((W / 2, 640 - size * 0.03), "-", font=font(SERIF, size * 0.8), fill=PAPER + (255,), anchor="mm")
+    counter(d, W / 2 + size * (0.25 + 0.31 * n2), 640, lost, u, 0.25, size, PAPER, places=0, length=0.7)
+    burst(d, W / 2, 640, u - 0.95, GOLD)
+    slam(fr, glyph("PriorLine", 130, fill=GOLD, glow=GOLD), W / 2, 1010, u, 1.0)
+    rise(fr, glyph("priorline.io", 110, fill=PAPER), W / 2, 1200, u, 1.15)
+    rise(fr, label("FREE. NO CARD.", 66, fill=GOLD), W / 2, 1350, u, 1.3)
 
 
 def scene_result(fr, d, u, p, f, on, c):
@@ -923,6 +1010,12 @@ def recent_hooks(path):
 
 def render(path, p, draft=False, fps=60, own=None, want=None):
     parts = story(p, recent_hooks(path), want)
+    rec = elite_record()
+    if rec and parts[-1][0] == "end":
+        # The record goes where the sign-off was, as wins and losses.
+        parts[-1][2]["record"] = rec
+        parts[-1] = ("end", f"Our elite picks {'went' if rec[2] == 'last week' else 'are'} {tally(rec[0])} and "
+                            f"{tally(rec[1])} {rec[2]}. PriorLine.", parts[-1][2])
     text = " ".join(s for _, s, _ in parts)
     with tempfile.TemporaryDirectory() as tmp:
         (sound, marks), cost = say(text, tmp, draft,
@@ -955,6 +1048,12 @@ def render(path, p, draft=False, fps=60, own=None, want=None):
         for i, (kind, _, ws) in enumerate(beats):
             if i:
                 fx.append((snd.whoosh(0.28), starts[i] - 0.10, 0.5))
+                fx.append((snd.pop(), starts[i] + 0.12, 0.35))      # the first thing on screen arrives with a pop
+        for m in marks:                                             # a key under every word, kept low
+            fx.append((snd.tick(), m[0], 0.16))
+        # Where the answer is. Until then the frame says how long is left to it.
+        pay = next((j for j, b in enumerate(beats) if b[0] in ("call", "result")), None)
+        pay_word = "THE RESULT" if p.get("actual") is not None else "THE CALL"
         silent_mp4 = Path(tmp) / "v.mp4"
         out = imageio_ffmpeg.write_frames(
             str(silent_mp4), (W, H), fps=fps, codec="libx264", quality=8, pix_fmt_in="rgb24",
@@ -992,6 +1091,14 @@ def render(path, p, draft=False, fps=60, own=None, want=None):
                 d.text((W / 2, 1650), NOTICE, font=font("Archivo-100-500", 23), fill=(210, 210, 210, 200),
                        anchor="mm")
                 d.rectangle([0, 0, W * t / total, 8], fill=GOLD + (255,))
+                if pay is not None and 0 < i < pay:
+                    left = max(1, math.ceil(starts[pay] + 0.5 - t))
+                    put(fr, chip(f"{pay_word} IN {left}"), W / 2, 228)
+                if kind in ("call", "result"):    # the answer lands and throws gold
+                    d = ImageDraw.Draw(fr, "RGBA")
+                    burst(d, W / 2, 700, u - on(p["side"] if kind == "call" else facts["result_cue"]), GOLD)
+                if i:
+                    fr = sweep(fr, u)
                 if u < 0.14:                      # the cut: a flash that is gone in four frames
                     fr = Image.blend(fr, Image.new("RGB", (W, H), PAPER), 0.5 * (1 - u / 0.14))
                 if kind == "call" and p.get("actual") is None:
@@ -1003,6 +1110,7 @@ def render(path, p, draft=False, fps=60, own=None, want=None):
                         hits.add(("call", i))
                         fx.append((snd.riser(), starts[i] + on(p["side"]) - 0.9, 0.45))
                         fx.append((snd.impact(), starts[i] + on(p["side"]), 1.0))
+                        fx.append((snd.chips(), starts[i] + on(p["side"]) + 0.12, 0.6))
                 out.send(fr.tobytes())
         finally:
             out.close()
@@ -1027,10 +1135,15 @@ def render(path, p, draft=False, fps=60, own=None, want=None):
             elif kind == "result":
                 fx.append((snd.riser(), word.get(parts[0][2]["result_cue"], s + 1.0) - 0.9, 0.45))
                 fx.append((snd.impact(), word.get(parts[0][2]["result_cue"], s + 1.0), 1.0))
+                fx.append((snd.chips(), word.get(parts[0][2]["result_cue"], s + 1.0) + 0.12, 0.6))
             elif kind == "honest":
                 fx.append((snd.impact(), word.get("was", s + 2.0), 0.8))
             elif kind == "end":
                 fx.append((snd.impact(), s + 0.02, 0.8))
+                if parts[-1][2].get("record"):
+                    for k in range(12):           # the count running up, then set down
+                        fx.append((snd.tick(), s + 0.12 + k * 0.055, 0.5))
+                    fx.append((snd.chips(9), s + 0.95, 0.7))
         mixed = snd.mix(sound, total, fx, own)
         mixed = mixed / max(1.0, float(np.abs(mixed).max()) / 0.97)
         wav = Path(tmp) / "a.wav"
@@ -1149,7 +1262,27 @@ def captions_for(p, f):
     return ig, x + "\n"
 
 
+def _selftest_record():
+    assert [tally(n) for n in (31, 305, 179, 200)] == ["thirty-one", "three oh five", "one seventy-nine", "two hundred"]
+    week = {"tiers": [{"edge_tier": "elite", "picks": 48, "hit_rate": 31 / 48}], "since": "2026-12-08"}
+    season = {"tiers": [{"tier": "elite", "picks": 484, "hit": 0.63}]}
+    real = bp.get
+    try:
+        bp.get = lambda api, path, **q: week if path == "record/by_tier" else season
+        assert elite_record() == (31, 17, "last week")
+        week["tiers"][0]["hit_rate"] = 0.5                      # a losing or even week is not said
+        assert elite_record() == (305, 179, "this season")
+        del week["since"]                                       # an API without the dates is not believed
+        week["tiers"][0]["hit_rate"] = 0.9
+        assert elite_record() == (305, 179, "this season")
+        season["tiers"][0]["hit"] = 0.5
+        assert elite_record() is None
+    finally:
+        bp.get = real
+
+
 def selftest():
+    _selftest_record()
     assert spoken(2.5) == "two and a half" and spoken(2.0) == "two" and spoken(3.8) == "three point eight" and spoken(91.47) == "about ninety-one"
     assert price_said(-220) == "minus two twenty" and price_said(150) == "plus one fifty"
     assert abs(needed(-220) - 0.6875) < 1e-9 and abs(needed(150) - 0.4) < 1e-9

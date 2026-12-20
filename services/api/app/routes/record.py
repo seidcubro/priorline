@@ -15,6 +15,8 @@ Every response reports the sample size next to the rate. A 100% hit rate on two
 picks is noise, and a number without its `n` invites exactly that mistake.
 """
 
+from datetime import date
+
 from fastapi import APIRouter, Query
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
@@ -183,6 +185,8 @@ def record_by_market(
 def record_by_tier(
     season: int | None = None,
     source: str = Query("all", pattern="^(all|live|backtest)$"),
+    since: date | None = None,
+    until: date | None = None,
 ):
     """Does a higher tier actually win more often?
 
@@ -198,6 +202,12 @@ def record_by_tier(
     if source != "all":
         where.append("source = :src")
         params["src"] = source
+    if since:
+        where.append("game_date >= :since")
+        params["since"] = since
+    if until:
+        where.append("game_date <= :until")
+        params["until"] = until
     rows = _rows(f"""
         SELECT edge_tier,
                COUNT(*) AS picks,
@@ -218,7 +228,7 @@ def record_by_tier(
     for r in rows:
         r["roi"] = (r["units"] / r["picks"]) if r["picks"] else None
     rows.sort(key=lambda r: order.get(r["edge_tier"], 9))
-    return {"ok": True, "tiers": rows}
+    return {"ok": True, "tiers": rows, "since": since, "until": until}
 
 
 @router.get("/record/replay")
